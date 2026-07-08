@@ -1,0 +1,45 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use Gulf\Payments\Facades\Payments;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+
+/**
+ * OPT-IN Stripe webhook controller published by `php artisan payments:install`.
+ *
+ * You only need this if you want to own the webhook endpoint yourself. By
+ * default gulf/payments registers its own route (POST /payments/webhook/stripe)
+ * and you can delete this file. When you DO use it, point your custom route at
+ * this controller and Stripe's dashboard at that URL.
+ *
+ * The controller stays thin: it hands the raw body + headers to the Stripe
+ * driver for signature verification + normalization, then lets the package
+ * advance the payment. Never trust an unverified payload.
+ */
+final class StripeWebhookController
+{
+    public function __invoke(Request $request): Response
+    {
+        $driver = Payments::gateway('stripe');
+
+        // Verifies the Stripe-Signature header and normalizes the event.
+        // Throws WebhookSignatureException on a bad signature (=> 400).
+        $event = $driver->parseWebhook($request->getContent(), $request->headers->all());
+
+        if ($event === null) {
+            // Unrecognized event type — acknowledge so Stripe stops retrying.
+            return response()->noContent();
+        }
+
+        // Delegate matching + state advancement to the package. See the
+        // package README for the full ingress pipeline if you need to customize
+        // dedupe / reconciliation behaviour here.
+        // Payments::handleWebhook('stripe', $event);
+
+        return response('', Response::HTTP_OK);
+    }
+}

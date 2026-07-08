@@ -1,0 +1,434 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Gulf\Payments\Webhooks;
+
+use Gulf\Payments\Contracts\GatewayDriver;
+use Gulf\Payments\Contracts\Metrics;
+use Gulf\Payments\Contracts\PaymentFlow;
+use Gulf\Payments\Contracts\PaymentRecord;
+use Gulf\Payments\Contracts\PaymentRepository;
+use Gulf\Payments\Contracts\SupportsReturnConfirmation;
+use Gulf\Payments\Data\Money;
+use Gulf\Payments\Data\NormalizedEvent;
+use Gulf\Payments\Events\WebhookReceived;
+use Gulf\Payments\Events\WebhookUnmatched;
+use Gulf\Payments\Exceptions\WebhookSignatureException;
+use Gulf\Payments\GatewayManager;
+use Gulf\Payments\Models\WebhookEvent;
+use Gulf\Payments\Services\DisputeSync;
+use Gulf\Payments\Services\PayoutSync;
+use Gulf\Payments\Services\RefundSync;
+use Gulf\Payments\State\PaymentTransitioner;
+use Gulf\Payments\Support\NullMetrics;
+use Gulf\Payments\Support\PaymentsLogger;
+use Gulf\Payments\Support\Redactor;
+use Gulf\Payments\Support\StripeRefundPayload;
+use Illuminate\Contracts\Container\Container;
+use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * The webhook ingress: verify → dedupe → advance → commit → emit (SPEC §5.4).
+ *
+ * The locked pipeline, in order:
+ *   1. resolve the driver named by the {gateway} route segment;
+ *   2. $driver->parseWebhook(raw body string, headers)
+ *        - bad signature → WebhookSignatureException → 400 (state untouched);
+ *        - unrecognized event type → parser returns null → 200 (ignore);
+ *   3. event(WebhookReceived) — sync, audit only, pre-transition;
+ *   4. inside one DB::transaction:
+ *        a. findByReference($event->gatewayReference);
+ *        b. no matching row → 202 "unmatched", DO NOT insert a dedupe row
+ *           (a webhook that raced ahead of initiate() is re-processed on
+ *            redelivery / by ReconcilePendingPayments — the slot is preserved);
+ *        c. CLAIM the (gateway,event_id) dedupe slot via insertOrIgnore FIRST so
+ *           concurrent identical deliveries serialize on the unique index — a
+ *           loser (affected 0) is a 200 duplicate no-op (F7);
+ *        d. resolve the flow, advance() it, and apply the event via the
+ *           transitioner (the ONLY status/ledger writer);
+ *        e. not applied (stale / out-of-order / illegal) → the slot stays claimed
+ *           (a redelivery of the same event_id is identical → no-op), still ACK 200.
+ *   5. domain events fire after commit (the transitioner already schedules them
+ *      via DB::afterCommit), so listeners always observe a durable row.
+ *
+ * The webhook-before-initiate 202 case (4b) returns BEFORE any dedupe insert, so
+ * that event is never consumed and is safely re-processed later. Persisted
+ * payloads are redacted (F4) so no PII/PAN is stored at rest.
+ */
+final class WebhookController
+{
+    private readonly Metrics $metrics;
+
+    /**
+     * $logger and $metrics are OPTIONAL, trailing, and default to no-ops so the
+     * controller resolves and behaves identically whether or not the integrator
+     * has wired observability. The container auto-resolves PaymentsLogger; Metrics
+     * (an interface) falls back to NullMetrics until bound.
+     */
+    public function __construct(
+        private readonly GatewayManager $gateways,
+        private readonly PaymentRepository $repository,
+        private readonly PaymentTransitioner $transitioner,
+        private readonly Dispatcher $events,
+        private readonly Container $container,
+        private readonly Redactor $redactor,
+        private readonly ?PaymentsLogger $logger = null,
+        ?Metrics $metrics = null,
+    ) {
+        $this->metrics = $metrics ?? new NullMetrics;
+    }
+
+    public function __invoke(Request $request, string $gateway): Response
+    {
+        $driver = $this->gateways->gateway($gateway);
+
+        try {
+            $event = $driver->parseWebhook($request->getContent(), $request->headers->all());
+        } catch (WebhookSignatureException) {
+            // Security boundary failure — never touch state.
+            $this->meter('payments.webhook.signature_failed', ['gateway' => $gateway]);
+            $this->logger?->warning('payments.webhook.signature_failed', ['gateway' => $gateway]);
+
+            return new Response('Invalid signature', Response::HTTP_BAD_REQUEST);
+        }
+
+        // Unrecognized / uninteresting event type: acknowledge and ignore.
+        if ($event === null) {
+            $this->meter('payments.webhook.ignored', ['gateway' => $gateway]);
+
+            return new Response('Ignored', Response::HTTP_OK);
+        }
+
+        return $this->ingest($gateway, $event, $driver);
+    }
+
+    /**
+     * WAVE 4 (return-URL ingress): confirm a payment from a browser return (GET
+     * redirect back to the app) for a driver that implements the OPTIONAL
+     * SupportsReturnConfirmation side-interface. A driver that does NOT implement
+     * it yields a 404 (the frozen GatewayDriver contract is untouched — no core
+     * driver is forced to grow a return primitive). Otherwise this reuses the
+     * VERBATIM §5.4 pipeline via ingest(): the return event verifies + normalizes
+     * exactly like a webhook, claims the SAME deterministic dedupe slot, and
+     * passes the state machine — so a browser return and its later webhook
+     * redelivery are the same logical event and are applied at most once.
+     */
+    public function return(Request $request, string $gateway): Response
+    {
+        $driver = $this->gateways->gateway($gateway);
+
+        if (! $driver instanceof SupportsReturnConfirmation) {
+            // This gateway confirms via webhook only — there is no return ingress.
+            return new Response('Not Found', Response::HTTP_NOT_FOUND);
+        }
+
+        try {
+            $event = $driver->parseReturn($request->query(), $request->headers->all());
+        } catch (WebhookSignatureException) {
+            $this->meter('payments.return.signature_failed', ['gateway' => $gateway]);
+            $this->logger?->warning('payments.return.signature_failed', ['gateway' => $gateway]);
+
+            return new Response('Invalid signature', Response::HTTP_BAD_REQUEST);
+        }
+
+        if ($event === null) {
+            $this->meter('payments.return.ignored', ['gateway' => $gateway]);
+
+            return new Response('Ignored', Response::HTTP_OK);
+        }
+
+        return $this->ingest($gateway, $event, $driver);
+    }
+
+    /**
+     * The shared §5.4 apply pipeline for a normalized event — reused VERBATIM by
+     * both the webhook POST (__invoke) and the return GET (return()): audit event
+     * → payout-class routing → one DB transaction of
+     * findByReference / claim-dedupe / advance / applyEventResult.
+     */
+    private function ingest(string $gateway, NormalizedEvent $event, GatewayDriver $driver): Response
+    {
+        $this->meter('payments.webhook.received', ['gateway' => $gateway, 'type' => $event->type]);
+        $this->logger?->info('payments.webhook.received', [
+            'gateway' => $gateway,
+            'type' => $event->type,
+            'event_id' => $event->eventId,
+            'reference' => $event->gatewayReference,
+        ]);
+
+        // Sync, audit-only — fired before any transition so apps can observe raw
+        // ingress even for events that end up unmatched or stale.
+        $this->events->dispatch(new WebhookReceived($gateway, $event));
+
+        // WAVE 2 item D: payout/fee events (payout.paid/failed/updated) carry NO
+        // payment_intent reference at all — a payout aggregates many charges, so
+        // there is no payments row to findByReference() against. Route these
+        // entirely around the payment-matching pipeline; they still claim their
+        // OWN (gateway, event_id) dedupe slot for idempotent redelivery.
+        if ($this->isPayoutClassEvent($event->type)) {
+            return $this->handlePayoutClassEvent($gateway, $event);
+        }
+
+        /** @var Response $response */
+        $response = DB::transaction(function () use ($gateway, $event, $driver): Response {
+            $record = $this->repository->findByReference($event->gatewayReference);
+            $matchedReference = $event->gatewayReference;
+
+            // FOLLOW-UP #1: a hosted Checkout Session row is keyed on the cs_
+            // session id (a payment-mode session has no payment_intent at
+            // creation), but checkout.session.completed's canonical reference is
+            // the pi_. When the primary lookup misses, try the session id carried
+            // in the event before giving up; on a hit, remember we matched by it
+            // so applyEventResult can upgrade the row cs_ -> pi_.
+            if ($record === null) {
+                $sessionReference = $this->sessionReference($event);
+
+                if ($sessionReference !== null) {
+                    $record = $this->repository->findByReference($sessionReference);
+
+                    if ($record !== null) {
+                        $matchedReference = $sessionReference;
+                    }
+                }
+            }
+
+            // (b) webhook-before-initiate: no row yet. 202 and DO NOT consume the
+            // dedupe slot, so the redelivery (or reconcile) applies it later. This
+            // MUST stay before any dedupe insert to preserve the SPEC §5.4
+            // no-consume guarantee for the race.
+            if ($record === null) {
+                $this->meter('payments.webhook.unmatched', ['gateway' => $gateway]);
+                $this->logger?->warning('payments.webhook.unmatched', [
+                    'gateway' => $gateway,
+                    'reference' => $event->gatewayReference,
+                    'event_id' => $event->eventId,
+                ]);
+                $this->dispatchQuietly(new WebhookUnmatched($gateway, $event->gatewayReference, $event->eventId));
+
+                return new Response('Unmatched', Response::HTTP_ACCEPTED);
+            }
+
+            // (c) F7: CLAIM the dedupe slot FIRST via insertOrIgnore so concurrent
+            // identical deliveries serialize on the unique (gateway,event_id). The
+            // winner (affected === 1) owns processing; a loser (affected === 0) is a
+            // duplicate → 200 no-op. This is the authority for dedupe; the previous
+            // separate exists() pre-check is redundant and removed.
+            if (! $this->claimDedupeSlot($gateway, $event)) {
+                $this->meter('payments.webhook.duplicate', ['gateway' => $gateway]);
+                $this->logger?->info('payments.webhook.duplicate', [
+                    'gateway' => $gateway,
+                    'event_id' => $event->eventId,
+                ]);
+
+                return new Response('Duplicate', Response::HTTP_OK);
+            }
+
+            // WAVE 2 item D: charge.dispute.updated / charge.dispute.closed are
+            // DISPUTE-ONLY — they must NEVER reach the transitioner (payment status
+            // semantics are unchanged; only dispute.created still flips a payment to
+            // Disputed, via the normal path below). Route them to DisputeSync and
+            // stop — the dedupe slot is already claimed above.
+            if ($this->isDisputeOnlyEvent($event->type)) {
+                $this->container->make(DisputeSync::class)->sync($gateway, $record, $event);
+
+                return new Response('OK', Response::HTTP_OK);
+            }
+
+            // (d) resolve the flow + advance it (flow-specific interpretation),
+            // then apply the flow's RESULT through the transitioner (state +
+            // ledger), keyed by the event for the monotonic guard (SPEC §5.4).
+            $result = $this->resolveFlowFor($record)->advance($record, $event, $driver);
+
+            // (e) apply. If NOT applied (stale / out-of-order / illegal) the slot
+            // stays claimed: a redelivery of the same event_id is identical and
+            // would no-op anyway, and the webhook-before-initiate 202 case already
+            // returned above BEFORE any insert, so that guarantee is preserved.
+            // $matchedReference lets a cs_-keyed hosted-checkout row be upgraded to
+            // its pi_ on completion (FOLLOW-UP #1).
+            $applied = $this->transitioner->applyEventResult($record, $result, $event, matchedReference: $matchedReference);
+
+            if ($applied) {
+                // WAVE 2 item D: dispute.created ALSO opens the dispute detail row,
+                // in addition to (unchanged) flipping the payment to Disputed above.
+                if ($event->type === 'charge.dispute.created') {
+                    $this->container->make(DisputeSync::class)->sync($gateway, $record, $event);
+                }
+
+                // WAVE 2 item A/D: the webhook-path per-refund row(s), additive
+                // beside the amount_refunded aggregate the transitioner just applied.
+                if ($this->isRefundEvent($event->type)) {
+                    $this->recordRefundsFromEvent($gateway, $record, $event);
+                }
+            }
+
+            return new Response('OK', Response::HTTP_OK);
+        });
+
+        return $response;
+    }
+
+    /**
+     * FOLLOW-UP #1: the hosted Checkout Session's OWN 'cs_...' id carried on a
+     * checkout.session.* event, when it differs from the event's canonical
+     * reference (the pi_). Used to locate a row keyed on the session id when the
+     * pi_ lookup misses. Null for any non-checkout-session event.
+     */
+    private function sessionReference(NormalizedEvent $event): ?string
+    {
+        $object = $event->raw['data']['object'] ?? null;
+
+        if (! is_array($object) || ($object['object'] ?? null) !== 'checkout.session') {
+            return null;
+        }
+
+        $id = $object['id'] ?? null;
+
+        return is_string($id) && $id !== '' && $id !== $event->gatewayReference ? $id : null;
+    }
+
+    /**
+     * WAVE 2 item D: payout.paid/failed/updated bypass the payment-matching
+     * pipeline entirely (see the isPayoutClassEvent() branch in __invoke()) —
+     * they still claim the (gateway, event_id) dedupe slot so a redelivered
+     * payout webhook does not double-write PayoutSync's rows.
+     */
+    private function handlePayoutClassEvent(string $gateway, NormalizedEvent $event): Response
+    {
+        /** @var Response $response */
+        $response = DB::transaction(function () use ($gateway, $event): Response {
+            if (! $this->claimDedupeSlot($gateway, $event)) {
+                $this->meter('payments.webhook.duplicate', ['gateway' => $gateway]);
+                $this->logger?->info('payments.webhook.duplicate', [
+                    'gateway' => $gateway,
+                    'event_id' => $event->eventId,
+                ]);
+
+                return new Response('Duplicate', Response::HTTP_OK);
+            }
+
+            $this->container->make(PayoutSync::class)->sync($gateway, $event);
+
+            return new Response('OK', Response::HTTP_OK);
+        });
+
+        return $response;
+    }
+
+    /**
+     * WAVE 2 item A/D: upsert every refund entry findable in the event's
+     * data.object (a bare Refund object for charge.refund.updated, or the
+     * refunds.data[] list carried by the Charge object for charge.refunded).
+     */
+    private function recordRefundsFromEvent(string $gateway, PaymentRecord $record, NormalizedEvent $event): void
+    {
+        $object = $event->raw['data']['object'] ?? null;
+
+        if (! is_array($object)) {
+            return;
+        }
+
+        $refundSync = $this->container->make(RefundSync::class);
+
+        foreach (StripeRefundPayload::entries($object) as $entry) {
+            $refundSync->upsert(
+                payment: $record,
+                gateway: $gateway,
+                reference: $entry['reference'],
+                amount: Money::ofMinor($entry['amount'], $entry['currency']),
+                status: $entry['status'],
+                reason: $entry['reason'],
+                eventId: $event->eventId,
+            );
+        }
+    }
+
+    private function isDisputeOnlyEvent(string $type): bool
+    {
+        return $type === 'charge.dispute.updated' || $type === 'charge.dispute.closed';
+    }
+
+    private function isRefundEvent(string $type): bool
+    {
+        return $type === 'charge.refunded' || $type === 'charge.refund.updated';
+    }
+
+    private function isPayoutClassEvent(string $type): bool
+    {
+        return str_starts_with($type, 'payout.');
+    }
+
+    /**
+     * Atomically claim the (gateway, event_id) dedupe slot via insertOrIgnore.
+     * Returns true when THIS delivery inserted the row (affected === 1), false
+     * when a concurrent/prior delivery already owns it. The payload is redacted
+     * (F4) before persistence so no PII/PAN is stored at rest.
+     */
+    private function claimDedupeSlot(string $gateway, NormalizedEvent $event): bool
+    {
+        $now = now();
+
+        $affected = WebhookEvent::query()->insertOrIgnore([
+            'gateway' => $gateway,
+            'event_id' => $event->eventId,
+            'type' => $event->type,
+            'payload' => json_encode($this->redactor->redact($event->raw)),
+            'processed_at' => $now,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+
+        return $affected === 1;
+    }
+
+    /**
+     * Increment a metric defensively — a metrics driver must never break ingress.
+     *
+     * @param  array<string, string>  $tags
+     */
+    private function meter(string $name, array $tags = []): void
+    {
+        try {
+            $this->metrics->increment($name, 1, $tags);
+        } catch (\Throwable) {
+            // never throw from instrumentation
+        }
+    }
+
+    /**
+     * Dispatch an operational event defensively, after commit (mirroring the
+     * transitioner). A listener failure must never break the webhook response.
+     */
+    private function dispatchQuietly(object $event): void
+    {
+        try {
+            DB::afterCommit(function () use ($event): void {
+                $this->events->dispatch($event);
+            });
+        } catch (\Throwable) {
+            // never throw from instrumentation
+        }
+    }
+
+    /**
+     * Resolve the PaymentFlow strategy the record was created under.
+     */
+    private function resolveFlowFor(PaymentRecord $record): PaymentFlow
+    {
+        $class = $this->gateways->flowClassFor($record->strategy());
+
+        if ($class === null) {
+            throw new \RuntimeException(
+                "No flow strategy registered for [{$record->strategy()}] to advance webhook."
+            );
+        }
+
+        /** @var PaymentFlow $flow */
+        $flow = $this->container->make($class);
+
+        return $flow;
+    }
+}

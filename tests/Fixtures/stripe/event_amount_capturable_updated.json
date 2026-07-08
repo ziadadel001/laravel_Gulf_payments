@@ -1,0 +1,16 @@
+{
+    "id": "evt_capturable_0000000001",
+    "object": "event",
+    "type": "payment_intent.amount_capturable_updated",
+    "created": 1700000100,
+    "data": {
+        "object": {
+            "id": "pi_3Hold00000000000001",
+            "object": "payment_intent",
+            "amount": 10000,
+            "amount_capturable": 10000,
+            "currency": "usd",
+            "status": "requires_capture"
+        }
+    }
+}

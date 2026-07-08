@@ -1,0 +1,379 @@
+<?php
+
+declare(strict_types=1);
+
+use Gulf\Payments\Gateways\Stripe\StripeGateway;
+use Gulf\Payments\Models\Payment;
+use Gulf\Payments\Repositories\EloquentPaymentRepository;
+
+return [
+
+    /*
+    |--------------------------------------------------------------------------
+    | Default flow
+    |--------------------------------------------------------------------------
+    |
+    | The flow used when Payments::flow() is called without a name. Must be a
+    | key present in the 'flows' array below. Ships as 'pay_now'.
+    |
+    */
+
+    'default' => env('PAYMENTS_DEFAULT_FLOW', 'pay_now'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Preset
+    |--------------------------------------------------------------------------
+    |
+    | An optional business preset (ecommerce | saas | bookings | donations |
+    | invoicing | gulf) that pre-fills sensible flow/param/currency defaults as a
+    | FLOOR — anything you set in this file always wins over the preset. Leave
+    | null to configure everything explicitly. `payments:install --preset=<key>`
+    | prints the fragment it would apply.
+    |
+    */
+
+    'preset' => env('PAYMENTS_PRESET'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Money
+    |--------------------------------------------------------------------------
+    |
+    | brick/money is the ISO-4217 source of truth for currency precision. The
+    | default currency is used when a builder omits an explicit currency.
+    |
+    */
+
+    'money' => [
+        'default_currency' => env('PAYMENTS_CURRENCY', 'USD'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Idempotency
+    |--------------------------------------------------------------------------
+    |
+    | The payments.idempotency_key unique column is the durable source of truth
+    | for de-duplication (see the migration). 'enabled' controls whether the
+    | manager auto-mints a UUIDv7 key when the app supplies none; even when
+    | disabled the DB unique index still applies (dedup is never fully off).
+    | 'reuse_window' (seconds) is the inactivity threshold ReconcilePendingPayments
+    | waits before polling a stuck non-terminal row from the gateway.
+    |
+    */
+
+    'idempotency' => [
+        'enabled' => env('PAYMENTS_IDEMPOTENCY', true),
+        'reuse_window' => 86400,
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Webhooks
+    |--------------------------------------------------------------------------
+    |
+    | A single package route POST {prefix}/{gateway} ingests, verifies and
+    | de-duplicates gateway callbacks. When 'enabled' is false the reconcile /
+    | poll path becomes the confirmation mechanism for flows.
+    |
+    */
+
+    'webhooks' => [
+        'enabled' => env('PAYMENTS_WEBHOOKS', true),
+        'prefix' => 'payments/webhook',
+        'middleware' => ['api'],
+        'tolerance' => 300,
+        // Redirect-first gateways (PayPal, Tap/PayTabs/Moyasar) confirm via a
+        // browser GET return. DISABLED by default; enables GET {prefix}/{gateway}/return
+        // for drivers implementing Contracts\SupportsReturnConfirmation.
+        'return_url_enabled' => env('PAYMENTS_RETURN_URL', false),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Persistence
+    |--------------------------------------------------------------------------
+    |
+    | The owned 'payments' ledger is on by default. Setting 'enabled' to false
+    | selects a stateless repository, but the DB unique idempotency index still
+    | enforces de-duplication. The repository and model are swappable seams.
+    |
+    */
+
+    'persistence' => [
+        'enabled' => env('PAYMENTS_PERSISTENCE', true),
+        'connection' => env('PAYMENTS_DB_CONNECTION'),
+        'repository' => EloquentPaymentRepository::class,
+        'model' => Payment::class,
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Tenancy
+    |--------------------------------------------------------------------------
+    |
+    | Optional resolver (implements Gulf\Payments\Contracts\TenantResolver) for
+    | per-request credential resolution. null selects the single-tenant fast
+    | path.
+    |
+    */
+
+    'tenancy' => [
+        'resolver' => env('PAYMENTS_TENANCY_RESOLVER'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Optional schema modules
+    |--------------------------------------------------------------------------
+    |
+    | Opt-in universal data-model modules. Each is DUAL-gated: this flag AND the
+    | table actually existing (SchemaFeatures memoizes Schema::hasTable), so a
+    | flag with no migration is a silent no-op, never a fatal. Publish a module's
+    | migrations with `php artisan payments:install --with=<module>` (or --full).
+    | With every flag false (the default) the package runs on the 2 base tables
+    | and makes zero extra queries.
+    |
+    */
+
+    'schema' => [
+        'customers' => env('PAYMENTS_SCHEMA_CUSTOMERS', false),
+        'vault' => env('PAYMENTS_SCHEMA_VAULT', false),
+        'refunds' => env('PAYMENTS_SCHEMA_REFUNDS', false),
+        'disputes' => env('PAYMENTS_SCHEMA_DISPUTES', false),
+        'line_items' => env('PAYMENTS_SCHEMA_LINE_ITEMS', false),
+        'ledger' => env('PAYMENTS_SCHEMA_LEDGER', false),
+        'audit' => env('PAYMENTS_SCHEMA_AUDIT', false),
+        'payouts' => env('PAYMENTS_SCHEMA_PAYOUTS', false),
+        'fees' => env('PAYMENTS_SCHEMA_FEES', false),
+        'subscriptions' => env('PAYMENTS_SCHEMA_SUBSCRIPTIONS', false),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Logging
+    |--------------------------------------------------------------------------
+    |
+    | Payment lifecycle lines (webhook received/unmatched/duplicate, transition
+    | applied/rejected, sweep counts) go to this log channel; every context array
+    | is passed through the Redactor first so no PAN/PII is ever written. If the
+    | channel is undefined the package falls back to the default logger.
+    |
+    */
+
+    'logging' => [
+        'channel' => env('PAYMENTS_LOG_CHANNEL', 'payments'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Metrics
+    |--------------------------------------------------------------------------
+    |
+    | Optional Gulf\Payments\Contracts\Metrics implementation for counters/gauges
+    | at the payment choke points. null => a no-op NullMetrics (zero overhead).
+    | Point 'driver' at a class the container can resolve to ship metrics to your
+    | own backend (StatsD/Prometheus/etc.).
+    |
+    */
+
+    'metrics' => [
+        'driver' => env('PAYMENTS_METRICS_DRIVER'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Scheduling
+    |--------------------------------------------------------------------------
+    |
+    | The three safety-net jobs (reconcile pending, expire holds, settle due
+    | balances) are the app's responsibility to schedule. Set 'auto_register' to
+    | true and the package registers them for you (withoutOverlapping) using the
+    | crons below — otherwise add them to your own console schedule (see README).
+    |
+    */
+
+    'schedule' => [
+        'auto_register' => env('PAYMENTS_SCHEDULE_AUTO', false),
+        'queue' => env('PAYMENTS_SCHEDULE_QUEUE'),
+        'connection' => env('PAYMENTS_SCHEDULE_CONNECTION'),
+        'reconcile' => ['cron' => null],
+        'expire' => ['cron' => null],
+        'settle' => ['cron' => null],
+        'settle_subscriptions' => ['cron' => null],
+        'dispute_reminder' => ['cron' => null],
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Doctor thresholds
+    |--------------------------------------------------------------------------
+    |
+    | Warning thresholds for the `php artisan payments:doctor --prod` health
+    | checks (read-only). All optional; the defaults shown apply when omitted.
+    |
+    */
+
+    'doctor' => [
+        'thresholds' => [
+            'webhook_lag_minutes' => 60,
+            'stuck_minutes' => 120,
+            'expiring_holds_window_minutes' => 60,
+        ],
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Flow-param validation
+    |--------------------------------------------------------------------------
+    |
+    | Flows that implement Contracts\DescribesParams publish a param schema. When
+    | 'strict_params' is true the boot-time ConfigValidator ERRORS on an unknown
+    | or disallowed flow param (a typo like on_expiry => 'cancel'); otherwise such
+    | issues are logged at debug. `payments:flows` prints each flow's schema.
+    |
+    */
+
+    'validation' => [
+        'strict_params' => env('PAYMENTS_STRICT_PARAMS', false),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Settlement retry ceiling
+    |--------------------------------------------------------------------------
+    |
+    | Bounds off-session retries (deposit balances + subscription dunning) so a
+    | permanently dead card doesn't retry forever. On exhaustion a
+    | PaymentBalanceSettlementExhausted event fires. Hard declines
+    | (lost_card/stolen_card/fraudulent) short-circuit immediately when
+    | 'hard_decline_is_terminal' is true. (The deposit-balance ceiling additionally
+    | needs the settle_attempts column, published by the subscriptions module.)
+    |
+    */
+
+    'settlement' => [
+        'max_attempts' => env('PAYMENTS_SETTLEMENT_MAX_ATTEMPTS', 6),
+        'hard_decline_is_terminal' => env('PAYMENTS_SETTLEMENT_HARD_DECLINE_TERMINAL', true),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | HTTP — status endpoint
+    |--------------------------------------------------------------------------
+    |
+    | An optional JSON endpoint the client polls for a payment's status /
+    | next-action. DISABLED by default; when enabled its middleware MUST include
+    | an auth guard (the package refuses to load an unauthenticated money-data
+    | route). GET {prefix}/{uuid}. For MULTI-USER apps add an ownership gate too
+    | (e.g. 'can:view,payment') — any authed user can otherwise read any payment's
+    | client_secret by uuid. See docs/status-endpoint.md; payments:doctor warns.
+    |
+    */
+
+    'http' => [
+        'status_endpoint' => [
+            'enabled' => env('PAYMENTS_STATUS_ENDPOINT', false),
+            'middleware' => ['web', 'auth'],
+            'prefix' => 'payments/status',
+        ],
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Gateways
+    |--------------------------------------------------------------------------
+    |
+    | Each gateway names the driver CLASS ('driver') implementing GatewayDriver.
+    | The class name is the open/closed extension seam — the container autowires
+    | it. Adding a gateway = one driver class + one block here.
+    |
+    */
+
+    'gateways' => [
+
+        'stripe' => [
+            'driver' => StripeGateway::class,
+            'secret' => env('STRIPE_SECRET'),
+            'publishable' => env('STRIPE_KEY'),
+            'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
+            'api_version' => env('STRIPE_API_VERSION'),
+            'timeout' => env('STRIPE_TIMEOUT', 30),
+        ],
+
+        // 'paypal' => ['driver' => PayPalGateway::class, ...],
+
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Flows
+    |--------------------------------------------------------------------------
+    |
+    | A flow binds a named orchestration STRATEGY to a gateway plus data-only
+    | 'params'. Correctness lives in the strategy class, never in this array.
+    | Three flows ship as sensible defaults; apps may rename or duplicate them.
+    |
+    */
+
+    'flows' => [
+
+        // "Pay now." Create a PaymentIntent and confirm.
+        'pay_now' => [
+            'gateway' => 'stripe',
+            'strategy' => 'payment_intent',
+            'params' => [
+                'capture' => 'automatic',
+                'confirmation' => 'automatic',
+                'sca' => 'required',
+            ],
+        ],
+
+        // "Book for free now (a hold), pay within 24h or auto-void."
+        'book_pay_later' => [
+            'gateway' => 'stripe',
+            'strategy' => 'authorize_capture',
+            'params' => [
+                'capture' => 'manual',
+                'hold_for' => '24h',
+                'on_expiry' => 'void',
+            ],
+        ],
+
+        // "Deposit now, charge the remaining balance after an action or time."
+        'deposit_balance' => [
+            'gateway' => 'stripe',
+            'strategy' => 'deposit_balance',
+            'params' => [
+                'deposit' => 'immediate',
+                'balance' => 'deferred',
+                'settle' => 'action',
+                'off_session' => true,
+            ],
+        ],
+
+        // "Redirect to a hosted checkout / pay-by-link page." (Stripe Checkout.)
+        'pay_link' => [
+            'gateway' => 'stripe',
+            'strategy' => 'hosted_checkout',
+            'params' => [
+                'mode' => 'payment',
+                'success_url' => '/pay/success',
+                'cancel_url' => '/pay/cancel',
+            ],
+        ],
+
+        // "Recurring / subscription billing." First charge saves the card
+        // off-session; renewals are charged by the SettleDueSubscriptions sweep.
+        'subscription' => [
+            'gateway' => 'stripe',
+            'strategy' => 'recurring',
+            'params' => [
+                'off_session' => true,
+            ],
+        ],
+
+    ],
+
+];

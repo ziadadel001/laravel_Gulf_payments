@@ -1,0 +1,10 @@
+{
+    "id": "cs_test_0000000000000001",
+    "object": "checkout.session",
+    "status": "open",
+    "mode": "payment",
+    "currency": "usd",
+    "payment_intent": "pi_3Checkout0000000001",
+    "url": "https://checkout.stripe.com/c/pay/cs_test_0000000000000001",
+    "expires_at": 1893456000
+}

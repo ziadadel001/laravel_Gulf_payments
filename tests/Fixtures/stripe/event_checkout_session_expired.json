@@ -1,0 +1,16 @@
+{
+    "id": "evt_checkout_expired_0001",
+    "object": "event",
+    "type": "checkout.session.expired",
+    "created": 1700000200,
+    "data": {
+        "object": {
+            "id": "cs_test_0000000000000002",
+            "object": "checkout.session",
+            "status": "expired",
+            "mode": "payment",
+            "currency": "usd",
+            "payment_intent": null
+        }
+    }
+}

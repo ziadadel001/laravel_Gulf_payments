@@ -1,0 +1,10 @@
+{
+    "id": "re_3Refund000000000001",
+    "object": "refund",
+    "amount": 5000,
+    "currency": "usd",
+    "payment_intent": "pi_3Success0000000001",
+    "charge": "ch_3Success0000000001",
+    "status": "succeeded",
+    "reason": "requested_by_customer"
+}

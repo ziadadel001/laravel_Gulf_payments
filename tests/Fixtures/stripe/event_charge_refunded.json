@@ -1,0 +1,17 @@
+{
+    "id": "evt_refunded_00000000001",
+    "object": "event",
+    "type": "charge.refunded",
+    "created": 1700000500,
+    "data": {
+        "object": {
+            "id": "ch_3Success0000000001",
+            "object": "charge",
+            "amount": 12500,
+            "amount_refunded": 5000,
+            "currency": "usd",
+            "payment_intent": "pi_3Success0000000001",
+            "refunded": false
+        }
+    }
+}

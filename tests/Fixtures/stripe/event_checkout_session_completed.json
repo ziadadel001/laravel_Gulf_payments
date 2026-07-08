@@ -1,0 +1,16 @@
+{
+    "id": "evt_checkout_completed_0001",
+    "object": "event",
+    "type": "checkout.session.completed",
+    "created": 1700000100,
+    "data": {
+        "object": {
+            "id": "cs_test_0000000000000001",
+            "object": "checkout.session",
+            "status": "complete",
+            "mode": "payment",
+            "currency": "usd",
+            "payment_intent": "pi_3Checkout0000000001"
+        }
+    }
+}

@@ -1,0 +1,17 @@
+{
+    "id": "pi_3Action000000000001",
+    "object": "payment_intent",
+    "amount": 5000,
+    "amount_capturable": 0,
+    "amount_received": 0,
+    "currency": "eur",
+    "status": "requires_action",
+    "client_secret": "pi_3Action000000000001_secret_sca",
+    "next_action": {
+        "type": "redirect_to_url",
+        "redirect_to_url": {
+            "url": "https://hooks.stripe.com/3d_secure/authenticate?pi=pi_3Action000000000001",
+            "return_url": "https://merchant.test/return"
+        }
+    }
+}

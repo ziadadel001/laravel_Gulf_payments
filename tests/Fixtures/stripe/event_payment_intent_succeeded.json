@@ -1,0 +1,16 @@
+{
+    "id": "evt_succeeded_0000000001",
+    "object": "event",
+    "type": "payment_intent.succeeded",
+    "created": 1700000000,
+    "data": {
+        "object": {
+            "id": "pi_3Success0000000001",
+            "object": "payment_intent",
+            "amount": 12500,
+            "amount_received": 12500,
+            "currency": "usd",
+            "status": "succeeded"
+        }
+    }
+}

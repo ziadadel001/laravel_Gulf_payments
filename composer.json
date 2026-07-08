@@ -1,0 +1,80 @@
+{
+    "name": "gulf/payments",
+    "description": "Configuration-driven, multi-gateway payment orchestration for Laravel. Drivers expose primitives; flows compose them.",
+    "keywords": [
+        "laravel",
+        "payments",
+        "payment-gateway",
+        "stripe",
+        "orchestration",
+        "brick-money"
+    ],
+    "license": "MIT",
+    "type": "library",
+    "authors": [
+        {
+            "name": "Gulf",
+            "email": "officeegypt4@gmail.com"
+        }
+    ],
+    "require": {
+        "php": "^8.3",
+        "illuminate/support": "^11.0 || ^12.0",
+        "illuminate/contracts": "^11.0 || ^12.0",
+        "brick/money": "^0.9 || ^0.10",
+        "psr/log": "^3"
+    },
+    "require-dev": {
+        "orchestra/testbench": "^9.0 || ^10.0",
+        "pestphp/pest": "^3.0",
+        "pestphp/pest-plugin-laravel": "^3.0",
+        "larastan/larastan": "^3.0",
+        "laravel/pint": "^1.18",
+        "stripe/stripe-php": "^16.0",
+        "mockery/mockery": "^1.6",
+        "nesbot/carbon": "^2.72 || ^3.0"
+    },
+    "suggest": {
+        "stripe/stripe-php": "Required to use the Stripe gateway driver (composer require stripe/stripe-php:^16.0)."
+    },
+    "autoload": {
+        "psr-4": {
+            "Gulf\\Payments\\": "src/",
+            "Gulf\\Payments\\Database\\Factories\\": "database/factories/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Gulf\\Payments\\Tests\\": "tests/",
+            "Workbench\\App\\": "workbench/app/",
+            "Workbench\\Database\\Factories\\": "workbench/database/factories/",
+            "Workbench\\Database\\Seeders\\": "workbench/database/seeders/"
+        },
+        "files": [
+            "tests/Support/loadPaymentModule.php"
+        ]
+    },
+    "scripts": {
+        "test": "pest",
+        "test-coverage": "pest --coverage",
+        "analyse": "phpstan analyse",
+        "format": "pint",
+        "format-test": "pint --test"
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Gulf\\Payments\\PaymentsServiceProvider"
+            ]
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true,
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": true,
+            "phpstan/extension-installer": true
+        }
+    }
+}

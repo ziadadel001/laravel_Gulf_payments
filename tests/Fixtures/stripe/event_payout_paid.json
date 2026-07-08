@@ -1,0 +1,17 @@
+{
+    "id": "evt_payout_0000000001",
+    "object": "event",
+    "type": "payout.paid",
+    "created": 1700001000,
+    "data": {
+        "object": {
+            "id": "po_3Payout0000000001",
+            "object": "payout",
+            "amount": 50000,
+            "currency": "usd",
+            "status": "paid",
+            "arrival_date": 1700001000,
+            "destination": "ba_00000000000001"
+        }
+    }
+}

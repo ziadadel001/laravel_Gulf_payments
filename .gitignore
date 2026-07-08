@@ -1,0 +1,14 @@
+/vendor
+/composer.lock
+/.phpunit.cache
+/.phpunit.result.cache
+/build
+/coverage
+.phpstan.cache
+.idea
+.vscode
+.DS_Store
+/workbench/vendor
+/workbench/bootstrap/cache
+/workbench/storage
+Thumbs.db

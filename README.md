@@ -1,0 +1,871 @@
+# gulf/payments
+
+Configuration-driven, multi-gateway payment **orchestration** for Laravel.
+
+`gulf/payments` is a gateway-agnostic engine that *orchestrates* payments rather
+than wrapping a single provider. Gateway drivers expose low-level **primitives**
+(`createIntent`, `createCheckoutSession`, `authorize`, `capture`, `void`,
+`refund`, `retrieve`, `parseWebhook`); named **flows** compose those primitives
+into the business behaviours you actually ship — pay now, hold now / pay
+later, deposit now / balance later, hosted checkout, recurring billing. Adding
+a gateway is one driver class plus one config block.
+
+It ships as a complete platform, not just a Stripe wrapper: a fluent builder
+API, five reference flows, an opt-in universal data model (10 modules — vault,
+customers, refunds, disputes, line items, ledger, audit, payouts, fees,
+subscriptions), business-vertical config presets, model traits for
+`$order->pay()->charge(...)` ergonomics, a frontend confirm kit, a full
+diagnostics/scaffolding CLI, and a first-class testing fake. 375+ tests back
+the whole surface.
+
+**Lightweight by design: install only the gateways you need.** The Stripe SDK is
+a `suggest` dependency, pulled in on demand by `php artisan payments:install`. A
+project that never selects Stripe never drags `stripe/stripe-php` into its
+`vendor/`. Every optional schema module and business preset is opt-in too —
+with everything left at its default the package runs on 2 tables and makes
+zero extra queries. Stripe is gateway #1; the architecture is built for more.
+
+## Table of contents
+
+1. [Requirements](#requirements)
+2. [Installation](#installation)
+3. [Quick start — your first payment is Stripe](#quick-start--your-first-payment-is-stripe)
+4. [The five flows](#the-five-flows)
+5. [The fluent builder reference](#the-fluent-builder-reference)
+6. [Manager operations](#manager-operations)
+7. [Business presets](#business-presets)
+8. [The opt-in universal schema](#the-opt-in-universal-schema)
+9. [Model traits & scopes](#model-traits--scopes)
+10. [Subscriptions / recurring billing](#subscriptions--recurring-billing)
+11. [Configuration reference](#configuration-reference)
+12. [Webhooks & return-URL ingress](#webhooks--return-url-ingress)
+13. [Status endpoint & frontend confirm kit](#status-endpoint--frontend-confirm-kit)
+14. [Scheduling](#scheduling)
+15. [Events](#events)
+16. [Testing](#testing)
+17. [Command reference](#command-reference)
+18. [Extending — adding a gateway](#extending--adding-a-gateway)
+19. [Architecture](#architecture)
+20. [What's not in v1](#whats-not-in-v1)
+
+Deeper guides live under [`docs/`](docs/): one page per flow
+([`docs/flows/`](docs/flows/)), plus
+[`docs/configuration.md`](docs/configuration.md),
+[`docs/webhooks.md`](docs/webhooks.md),
+[`docs/status-endpoint.md`](docs/status-endpoint.md),
+[`docs/testing.md`](docs/testing.md), gateway fit matrices under
+[`docs/gateways/`](docs/gateways/), integration recipes under
+[`docs/recipes/`](docs/recipes/) (config splitting, covering fees, env/tenancy
+conventions, installments, marketplace destination charges), and
+[`docs/known-limitations.md`](docs/known-limitations.md) (operational caveats + the
+v2 roadmap).
+
+## Requirements
+
+- PHP `^8.3`
+- Laravel `^11.0 || ^12.0`
+- `brick/money` (hard dependency — ISO-4217 currency precision, incl. 3-decimal
+  KWD/BHD/OMR and zero-decimal JPY)
+- `stripe/stripe-php` `^16.0` — only when you use the Stripe gateway (installed on
+  selection, never forced)
+
+## Installation
+
+```bash
+composer require gulf/payments
+```
+
+Then run the guided installer:
+
+```bash
+php artisan payments:install
+```
+
+The installer:
+
+1. Publishes `config/payments.php` and the **core** migrations (2 tables:
+   `payments`, `payment_webhook_events`) — idempotent, safe to re-run.
+2. Shows a multiselect of every registered gateway. Select **Stripe**.
+3. Appends the missing `STRIPE_*` keys to your `.env` and `.env.example` inside a
+   marked block.
+4. If `stripe/stripe-php` is not installed, prints the exact line to run — the
+   package **never** shells out to composer itself:
+
+   ```bash
+   composer require stripe/stripe-php:^16.0
+   ```
+5. Interactively offers the opt-in [schema modules](#the-opt-in-universal-schema)
+   as a second multiselect (see below for non-interactive flags).
+
+Non-interactive / CI usage (no TTY) requires an explicit gateway selection:
+
+```bash
+php artisan payments:install --gateway=stripe        # one or more --gateway=<key>
+php artisan payments:install --all                   # every registered gateway
+php artisan payments:install --gateway=stripe --dry-run   # preview, writes nothing
+php artisan payments:install --with=refunds --with=vault  # modules only, no gateway required
+php artisan payments:install --full                  # every optional schema module
+php artisan payments:install --preset=bookings        # print a business-preset fragment (guidance only)
+```
+
+Finally run the migrations to create the ledger:
+
+```bash
+php artisan migrate
+```
+
+### Stripe credentials
+
+The installer writes these keys; fill them from your Stripe Dashboard:
+
+| Env key                 | Where to get it                                                            |
+| ----------------------- | -------------------------------------------------------------------------- |
+| `STRIPE_SECRET`         | Dashboard → Developers → API keys → **Secret key** (`sk_...`)              |
+| `STRIPE_KEY`            | Dashboard → Developers → API keys → **Publishable key** (`pk_...`)        |
+| `STRIPE_WEBHOOK_SECRET` | Dashboard → Developers → Webhooks → your endpoint → **Signing secret** (`whsec_...`) |
+
+Optional: `STRIPE_API_VERSION` (defaults to the driver's pinned version) and
+`STRIPE_TIMEOUT` (seconds, default `30`).
+
+## Quick start — your first payment is Stripe
+
+The public entrypoint is the `Payments` facade (a singular `Payment` alias also
+works). `Payments::flow($name)` returns a fluent builder; a terminal amount
+verb (`charge` / `hold` / `deposit`) plus `->execute()` runs the flow and
+returns a `PendingPayment`.
+
+```php
+use Gulf\Payments\Facades\Payments;
+use Gulf\Payments\Data\Money;
+
+$pending = Payments::flow('pay_now')
+    ->charge(Money::of('12.50', 'USD'))
+    ->customer($user->stripe_customer_id)   // optional
+    ->paymentMethod($request->input('pm'))  // a Stripe PaymentMethod id (pm_...)
+    ->metadata(['order_id' => $order->id])
+    ->for($order)                           // optional morph subject on the ledger row
+    ->execute();
+
+// 3-D Secure / next action needed? Hand the gateway-agnostic action to the client.
+if ($pending->requiresAction()) {
+    return response()->json([
+        'client_secret' => $pending->clientSecret(),   // Stripe SCA confirm
+        'redirect_url'  => $pending->redirectUrl(),     // hosted-redirect gateways
+        'action'        => $pending->action(),           // the RedirectAction VO
+    ]);
+}
+
+return response()->json([
+    'status'    => $pending->status()->value,   // e.g. "succeeded"
+    'reference' => $pending->gatewayReference(), // e.g. "pi_..."
+    'payment'   => $pending->payment()->uuid(),  // the ledger row's uuid
+]);
+```
+
+`Money::of('12.50', 'USD')` takes a human/major amount; precision beyond the
+currency's exponent throws rather than silently rounding. Use
+`Money::ofMinor(1250, 'USD')` for integer minor units, and note 3-decimal
+currencies — `Money::of('12.500', 'KWD')` is `12500` minor units.
+
+## The five flows
+
+Each flow is a strategy class selected by a config key (`config/payments.php`
+under `flows`). Five flows ship as sensible defaults; rename, duplicate, or
+point new config entries at any strategy freely. Deep guides for the first
+three: [`docs/flows/`](docs/flows/).
+
+### `pay_now` — charge now
+
+**Strategy:** `payment_intent`. Create a PaymentIntent and confirm it. The
+`params.confirmation` knob picks the sub-mode:
+
+- `automatic` (shipped default) — create **and** confirm in one call. When the
+  card settles inline you get a synchronous `Succeeded`; otherwise the gateway
+  hands back a `RequiresAction`/`Processing` state to finish client-side.
+- `manual` / `webhook` / `poll` — create the intent and return the
+  `client_secret`; the terminal state arrives later via a webhook or the reconcile
+  poll.
+
+```php
+$pending = Payments::flow('pay_now')
+    ->charge(Money::of('49.00', 'USD'))
+    ->paymentMethod($pmId)
+    ->execute();
+```
+
+Lifecycle: `Created → (RequiresAction → Processing →) Succeeded` (or `Failed`).
+Full guide: [`docs/flows/pay-now.md`](docs/flows/pay-now.md).
+
+### `book_pay_later` — hold now, capture or auto-void later
+
+**Strategy:** `authorize_capture`. Authorize a hold (PaymentIntent
+`capture_method: manual`): the card is authorized and funds are held, but the
+customer is **not charged** until you capture. "Book for free" = an
+authorization hold.
+
+```php
+use Gulf\Payments\Models\Payment;
+
+$pending = Payments::flow('book_pay_later')
+    ->hold(Money::of('100.00', 'USD'))
+    ->expiresIn(hours: 24)                          // auto-void deadline
+    ->for($booking)
+    ->onCapture(fn (Payment $p) => /* fulfil */)     // process-local sugar
+    ->onExpiry(fn (Payment $p) => /* release */)     // process-local sugar
+    ->execute();
+```
+
+- **Capture** within the window → `Payments::capture($uuid)` (optionally a partial
+  `Money`) → `Succeeded`, fires `PaymentCaptured` (and the `onCapture` sugar).
+- **Auto-void**: the scheduled `ExpireHeldPayments` job voids any
+  `Authorized`/`RequiresCapture` row past `expires_at` → `Canceled`, fires
+  `PaymentCanceled`.
+
+Full guide: [`docs/flows/book-pay-later.md`](docs/flows/book-pay-later.md).
+
+### `deposit_balance` — deposit now, charge the balance later
+
+**Strategy:** `deposit_balance`. Charge a deposit now (with
+`setup_future_usage: off_session` so the payment method is saved), then settle
+the remaining balance later off-session using the saved PM. Modelled as **two
+charges on one ledger row**, not partial capture (Stripe partial capture voids
+the remainder).
+
+```php
+use Gulf\Payments\Models\Payment;
+
+$pending = Payments::flow('deposit_balance')
+    ->deposit(Money::of('30.00', 'USD'))            // charged now
+    ->balance(Money::of('70.00', 'USD'))            // charged later
+    ->customer($user->stripe_customer_id)           // required for the off-session charge
+    ->paymentMethod($pmId)
+    ->settleBalanceAfter(now()->addDays(7))         // optional auto-settle time
+    ->onBalanceCharged(fn (Payment $p) => /* … */)
+    ->execute();
+```
+
+- **Settle** on demand → `Payments::settleBalance($uuid)` → a second off-session
+  PaymentIntent on the saved PM; on success fires `PaymentBalanceCharged`.
+- **Auto-settle**: the scheduled `SettleDueBalances` job settles any row past
+  `balance_due_at`.
+- A hard off-session decline records a linked `Failed` child row (fires
+  `PaymentFailed`) and rethrows — the deposit itself stands and the balance is
+  left intact for retry, up to `config('payments.settlement.max_attempts')`
+  (see [Subscriptions / recurring billing](#subscriptions--recurring-billing)).
+
+Full guide: [`docs/flows/deposit-balance.md`](docs/flows/deposit-balance.md).
+
+### `hosted_checkout` — redirect to a gateway-hosted page
+
+**Strategy:** `hosted_checkout` (shipped under the config key `pay_link` —
+rename freely). Sends the customer to a gateway-hosted payment page (Stripe
+Checkout / pay-by-link) instead of confirming client-side; ideal for
+e-commerce checkout, donations, and invoicing pay-links.
+
+```php
+$pending = Payments::flow('pay_link')
+    ->charge(Money::of('25.00', 'USD'))
+    ->returnUrl('/pay/success')
+    ->cancelUrl('/pay/cancel')
+    ->execute();
+
+return redirect($pending->redirectUrl());
+```
+
+Lifecycle (zero new `PaymentStatus` cases, zero migrations): `Created
+─initiate()→ Redirect` → `checkout.session.completed` moves it to `Processing`
+(money not yet moved) → `payment_intent.succeeded` moves it to `Succeeded`;
+`checkout.session.expired` moves it to `Expired`. `params.mode` accepts
+`payment | setup | subscription`.
+
+### `subscription` — recurring / off-session renewals
+
+**Strategy:** `recurring` (shipped under the config key `subscription`). The
+first charge saves the card off-session (mirroring `deposit_balance`'s
+precedent); call `->recurEvery()` with an ISO-8601 period to schedule renewals
+once the opt-in `subscriptions` module is installed (see
+[Subscriptions / recurring billing](#subscriptions--recurring-billing) below).
+
+```php
+$pending = Payments::flow('subscription')
+    ->charge(Money::of('19.00', 'USD'))
+    ->customer($user->stripe_customer_id)
+    ->paymentMethod($pmId)
+    ->recurEvery('P1M')   // monthly — needs the 'subscriptions' schema module
+    ->execute();
+```
+
+## The fluent builder reference
+
+`Payments::flow($name)` returns a `Gulf\Payments\PendingPaymentBuilder`. Every
+setter returns `$this`. Exactly one terminal amount verb is required before
+`->execute()`.
+
+| Method                                                      | Purpose                                                                                 |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `charge(Money $amount)`                                     | **Terminal.** Pay-now amount (create + confirm).                                        |
+| `hold(Money $amount)`                                       | **Terminal.** Authorize/hold amount — funds held, not charged until capture.            |
+| `deposit(Money $amount)`                                    | **Terminal.** Deposit charged now (`deposit_balance`).                                   |
+| `balance(Money $amount)`                                    | The deferred remainder charged later (`deposit_balance`).                                |
+| `expiresIn(int $hours = 0, int $minutes = 0, int $days = 0, int $seconds = 0)` | Hold / session deadline as `now()` + interval (drives auto-void). |
+| `settleBalanceAfter(\DateInterval\|\DateTimeInterface\|int $after)` | When to auto-settle the balance; `int` = seconds from now.                     |
+| `for(Model $subject)`                                       | Attach a polymorphic subject (order/booking) to the ledger row.                         |
+| `customer(string $reference)`                               | Gateway customer id (e.g. Stripe `cus_...`).                                             |
+| `paymentMethod(string $paymentMethod)`                      | Gateway payment-method id (e.g. Stripe `pm_...`).                                        |
+| `currency(string $currency)`                                | Records an uppercased currency hint. The authoritative currency is the one on the `Money` you pass to `charge()`/`hold()`/`deposit()`. |
+| `idempotencyKey(string $key)`                               | App-supplied idempotency key (else the manager mints a UUIDv7).                          |
+| `metadata(array $metadata)`                                 | Merged into the ledger row + forwarded to the gateway.                                   |
+| `returnUrl(string $url)` / `cancelUrl(string $url)`         | For redirect / hosted flows.                                                             |
+| `via(string $gateway)`                                      | Override the flow's configured gateway.                                                  |
+| `recurEvery(string $period)`                                | ISO-8601 recurrence period (e.g. `'P1M'`, `'P1Y'`). Anchors a `payment_subscriptions` schedule row to this charge — needs the opt-in `subscriptions` module; a no-op otherwise. |
+| `withLineItems(array $items)`                                | Immutable charge-time snapshot for the opt-in `line_items` module. Each item: `amount` (a `Money`, required), plus optional `type`, `description`, `quantity`, `unit_amount` (`Money`), `tax_amount` (`Money`), `sellable` (morphed `Model`), `metadata`. Validated up front — throws before any row is persisted. |
+| `onCapture(callable)` / `onExpiry(callable)` / `onSucceeded(callable)` / `onFailed(callable)` / `onBalanceCharged(callable)` | Process-local, payment-scoped one-off listener sugar (see [Events](#events)). |
+| `execute(): PendingPayment`                                 | **Terminal.** Persists the `created` row, runs `initiate()`, returns the result.        |
+
+`PendingPayment` exposes: `requiresAction(): bool`, `action(): ?RedirectAction`,
+`redirectUrl(): ?string`, `clientSecret(): ?string`, `status(): PaymentStatus`,
+`gatewayReference(): ?string`, `payment(): PaymentRecord`, `result(): FlowResult`.
+
+## Manager operations
+
+Follow-up operations are explicit on the `Payments` facade — they are never
+implicit side effects of the builder:
+
+```php
+Payments::capture($uuid, Money::ofMinor(3000, 'USD')); // partial or full (null)
+Payments::void($uuid);                                  // release an uncaptured hold
+Payments::refund($uuid, Money::of('5.00', 'USD'), 'requested_by_customer');
+Payments::settleBalance($uuid);                         // charge the saved balance
+Payments::chargeSubscription($subscriptionUuid);        // off-session-charge the next renewal period
+
+Payments::find($uuid);                                  // ?PaymentRecord — a read-only lookup
+Payments::gateway('stripe')->capture($ref, $amount);    // raw driver primitive
+```
+
+`chargeSubscription()` charges the saved off-session PM for the subscription's
+next period, parents the renewal as a normal `payments` row under the anchor
+charge (so refund/void/dispute work on it unchanged), and advances a dunning
+ladder (`past_due`, `retry_attempt++`, eventually `canceled` +
+`PaymentBalanceSettlementExhausted`) on a hard decline — see
+[Subscriptions / recurring billing](#subscriptions--recurring-billing).
+
+## Business presets
+
+`config('payments.preset')` (env `PAYMENTS_PRESET`) applies a named
+`ConfigPreset` as a **floor**: the preset's flow/param/currency/schedule
+defaults apply first, then your app's actual `config/payments.php`
+customizations always win. A preset never flips a schema flag or rewrites PHP
+— `payments:install --preset=<key>` only prints the fragment it would apply,
+as a copy/paste reminder.
+
+| Preset | Key | What it does |
+| --- | --- | --- |
+| E-commerce | `ecommerce` | Suggests a `checkout` (`hosted_checkout`) flow entry alongside `pay_now`, plus reconcile/expire cron cadences. |
+| SaaS | `saas` | Adds a `subscription` (`recurring`) flow entry and a 15-minute reconcile cadence for off-session renewals. |
+| Bookings | `bookings` | Tunes `book_pay_later`'s hold window to 48h and a tighter 15-minute expire cadence. |
+| Donations | `donations` | Adds a `donation` (`hosted_checkout`) pay-by-link flow entry. |
+| Invoicing | `invoicing` | Adds `invoice` (webhook-confirmed `pay_now`) and `installment` (`deposit_balance`, time-settled) flow entries plus an hourly settle cadence. |
+| Gulf | `gulf` | GCC-market defaults — `money.default_currency` = `KWD` (brick/money's own ISO-4217 table already handles the 3-decimal precision correctly). |
+
+```bash
+php artisan payments:install --preset=bookings
+```
+
+```env
+PAYMENTS_PRESET=bookings
+```
+
+## The opt-in universal schema
+
+The core install is **2 tables**: `payments` (the ledger) and
+`payment_webhook_events` (the dedupe/audit store). Ten additional modules are
+available, each **dual-gated** — a `config('payments.schema.<module>')` flag
+**and** the table actually existing (`SchemaFeatures` memoizes
+`Schema::hasTable()`), so a flag with no migration published is a silent
+no-op, never a fatal. With every flag at its default (`false`) the package
+makes zero extra queries.
+
+| Module | Flag / env | Table | What it adds |
+| --- | --- | --- | --- |
+| Customers | `schema.customers` / `PAYMENTS_SCHEMA_CUSTOMERS` | `payment_customers` | Gateway customer identities per owner, opportunistically upserted. |
+| Vault | `schema.vault` / `PAYMENTS_SCHEMA_VAULT` | `payment_methods` | Saved cards (type/brand/last4/exp/fingerprint columns; enrichment is v2 — see below). |
+| Refunds | `schema.refunds` / `PAYMENTS_SCHEMA_REFUNDS` | `payment_refunds` | A per-refund row (id/amount/status/reason), upserted from both the API path and the webhook path. |
+| Disputes | `schema.disputes` / `PAYMENTS_SCHEMA_DISPUTES` | `payment_disputes` | Chargeback rows; drives the `RemindDisputeEvidence` sweep. |
+| Line items | `schema.line_items` / `PAYMENTS_SCHEMA_LINE_ITEMS` | `payment_line_items` | An immutable charge-time snapshot via `->withLineItems()`. |
+| Ledger (Tier-A) | `schema.ledger` / `PAYMENTS_SCHEMA_LEDGER` | `payment_transactions` | A transaction-level audit trail alongside the aggregate ledger. |
+| Status audit | `schema.audit` / `PAYMENTS_SCHEMA_AUDIT` | `payment_status_transitions` | Every applied status transition (feeds the status endpoint's `timeline`). |
+| Payouts | `schema.payouts` / `PAYMENTS_SCHEMA_PAYOUTS` | `payment_payouts` | Gateway payout/settlement records. |
+| Fees | `schema.fees` / `PAYMENTS_SCHEMA_FEES` | `payment_fees` | Gateway processing-fee records. |
+| Subscriptions | `schema.subscriptions` / `PAYMENTS_SCHEMA_SUBSCRIPTIONS` | `payment_subscriptions` (+ a `settle_attempts` column on `payments`) | Recurring-billing schedule rows + the settlement retry ceiling (see below). |
+
+Publish a module's migrations without selecting a gateway:
+
+```bash
+php artisan payments:install --with=refunds --with=vault
+php artisan payments:install --full   # every module
+```
+
+Then flip its flag (`.env` or `config/payments.php`) and `php artisan migrate`.
+`php artisan payments:backfill-refunds` retroactively fills `payment_refunds`
+from already-retained webhook payloads once the module is enabled after the
+fact.
+
+## Model traits & scopes
+
+Mix these onto your own Eloquent models for `$order->pay()->charge(...)`
+ergonomics without touching the package internals:
+
+| Trait | Use on | Gives you |
+| --- | --- | --- |
+| `Concerns\HasPayments` | Any subject model (Order, Booking, ...) | Read-only: `payments()` (`MorphMany`), `payment()` (latest row), `paymentStatus()`, `isPaid()`, `isPaymentPending()`, `totalPaid()`, `totalRefunded()`. |
+| `Concerns\Payable` | Any subject model | Everything in `HasPayments`, plus write sugar: `pay(?string $flow = null)`, `holdPayment()`, `depositPayment()` — each returns a `PendingPaymentBuilder` pre-attached via `->for($this)`; you still finish with `->execute()`. |
+| `Concerns\HasPaymentMethods` | The model that owns a gateway customer (User/Team/...) | `paymentCustomers()`, `paymentMethods()`, `defaultPaymentMethod()` — reads the opt-in `customers`/`vault` modules. |
+| `Concerns\HasPaymentsConnection` | Any optional-schema-module model | Routes the model onto `config('payments.persistence.connection')` when set, else its own default connection. |
+
+```php
+class Order extends Model
+{
+    use Payable;
+}
+
+$order->pay()->charge(Money::of('49.00', 'USD'))->paymentMethod($pmId)->execute();
+
+$order->isPaid();          // bool
+$order->totalRefunded();   // Money
+```
+
+`Models\Payment` also ships query scopes used internally by `payments:doctor`
+and the scheduled jobs, handy for your own dashboards: `nonTerminal()`,
+`stuck(?int $thresholdMinutes)`, `expiringSoon(?int $windowMinutes)`,
+`dueForSettlement()`, `forSubject(Model $subject)`,
+`failedChildrenOf($parent)`.
+
+## Subscriptions / recurring billing
+
+Recurring billing composes existing primitives rather than adding new state:
+
+1. `Payments::flow('subscription')->charge(...)->recurEvery('P1M')->execute()`
+   charges the first period off-session-saving the PM and, when the
+   `subscriptions` module is installed, creates a `payment_subscriptions` row
+   anchored to that payment.
+2. The scheduled `SettleDueSubscriptions` job (or an explicit
+   `Payments::chargeSubscription($uuid)`) off-session-charges the next period
+   as a **normal `payments` row** parented to the anchor — refund/void/dispute
+   work on it unchanged.
+3. A deterministic idempotency key (`sub:<uuid>:p<period>:r<retry>`) means a
+   concurrent duplicate of the same period+attempt no-ops rather than
+   double-charging, while a genuine dunning retry (`retry_attempt` bumped)
+   re-attempts the card.
+4. On a hard decline, the ladder advances: `past_due`, `retry_attempt++`,
+   until `config('payments.settlement.max_attempts')` is reached (or a hard
+   decline code short-circuits it via `settlement.hard_decline_is_terminal`),
+   at which point the subscription is `canceled` and
+   `PaymentBalanceSettlementExhausted` fires. The same ceiling applies to
+   `deposit_balance` balance-charge retries once the `subscriptions` module's
+   `settle_attempts` column is present.
+
+```php
+$schedule->job(new \Gulf\Payments\Jobs\SettleDueSubscriptions)->hourly();
+```
+
+## Configuration reference
+
+`config/payments.php` is the single source of truth. Full annotation:
+[`docs/configuration.md`](docs/configuration.md).
+
+| Key                          | Meaning                                                                                                   |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `default`                    | Flow used when `Payments::flow()` is called with no name. Ships as `pay_now`. Env: `PAYMENTS_DEFAULT_FLOW`. |
+| `preset`                     | Optional business preset key (see [Business presets](#business-presets)). Env: `PAYMENTS_PRESET`.          |
+| `money.default_currency`     | Declares the project's default currency. In practice each builder call passes a `Money` that already carries its currency. Env: `PAYMENTS_CURRENCY` (default `USD`). |
+| `idempotency.enabled`        | Auto-mint a UUIDv7 key when the app supplies none. When `false` an app key is still forwarded, and the DB unique index still dedupes. Env: `PAYMENTS_IDEMPOTENCY`. |
+| `idempotency.reuse_window`   | Seconds after which a stuck `created` row may be re-keyed / reconciled (default `86400`).                  |
+| `webhooks.enabled`           | Register the ingress route. `false` → confirmation happens via poll/reconcile instead. Env: `PAYMENTS_WEBHOOKS`. |
+| `webhooks.prefix`            | Route prefix (default `payments/webhook` → `POST payments/webhook/{gateway}`).                             |
+| `webhooks.middleware`        | Middleware for the ingress route (default `['api']`).                                                      |
+| `webhooks.tolerance`         | Signature timestamp window in seconds (default `300`).                                                     |
+| `webhooks.return_url_enabled`| Registers `GET {prefix}/{gateway}/return` for redirect-first gateways. Disabled by default. Env: `PAYMENTS_RETURN_URL`. |
+| `persistence.enabled`        | The owned ledger is on by default. Env: `PAYMENTS_PERSISTENCE`.                                            |
+| `persistence.connection`     | Optional DB connection for the ledger (and every optional-schema-module model). Env: `PAYMENTS_DB_CONNECTION`. |
+| `persistence.repository`     | Swappable `PaymentRepository` implementation.                                                             |
+| `persistence.model`          | Swappable `Payment` model.                                                                                 |
+| `tenancy.resolver`           | Optional `TenantResolver` for per-request credentials. `null` = single-tenant. Env: `PAYMENTS_TENANCY_RESOLVER`. |
+| `schema.*`                   | The 10 opt-in module flags (see [The opt-in universal schema](#the-opt-in-universal-schema)).             |
+| `logging.channel`            | Log channel for lifecycle lines (webhook received/duplicate, transition applied, sweep counts) — every context array is redacted first. Env: `PAYMENTS_LOG_CHANNEL` (default `payments`). |
+| `metrics.driver`             | Optional `Contracts\Metrics` implementation class; `null` = a no-op `NullMetrics`. Env: `PAYMENTS_METRICS_DRIVER`. |
+| `schedule.auto_register`     | `true` registers the safety-net jobs onto the app scheduler for you. Env: `PAYMENTS_SCHEDULE_AUTO`.        |
+| `schedule.queue` / `.connection` | Optional shared queue/connection for the auto-registered jobs.                                         |
+| `schedule.reconcile.cron` / `.expire.cron` / `.settle.cron` / `.settle_subscriptions.cron` / `.dispute_reminder.cron` | Per-job cron override; `null` uses the sensible shipped default frequency. |
+| `doctor.thresholds.*`        | Warning thresholds (`webhook_lag_minutes`, `stuck_minutes`, `expiring_holds_window_minutes`) for `payments:doctor --prod`. |
+| `validation.strict_params`   | `true` makes the boot-time `ConfigValidator` error (rather than log) on an unknown/disallowed flow param. Env: `PAYMENTS_STRICT_PARAMS`. |
+| `settlement.max_attempts` / `.hard_decline_is_terminal` | The off-session retry ceiling for deposit balances and subscription dunning. Env: `PAYMENTS_SETTLEMENT_MAX_ATTEMPTS` / `PAYMENTS_SETTLEMENT_HARD_DECLINE_TERMINAL`. |
+| `http.status_endpoint.*`     | The opt-in status-polling endpoint (see [Status endpoint & frontend confirm kit](#status-endpoint--frontend-confirm-kit)). |
+| `gateways.stripe`            | Stripe driver class + credentials (all from env).                                                         |
+| `flows.*`                    | Each binds a `gateway` + `strategy` + data-only `params`.                                                  |
+
+**The two toggles the product owner asked for:**
+
+- **Webhook or not** — `webhooks.enabled`. `true` registers
+  `POST /payments/webhook/{gateway}` for terminal-state confirmations. `false`
+  removes the route entirely; the `ReconcilePendingPayments` schedule (poll)
+  then drives confirmation. Per-flow you can also set `params.confirmation` to
+  `automatic | manual | webhook | poll`.
+- **Idempotency or not** — `idempotency.enabled`. `true` auto-mints a key when you
+  supply none. `false` does **not** disable dedup: an app-supplied key is still
+  honoured, and the single-column DB unique index on `idempotency_key` always
+  applies (the manager namespaces app keys per tenant as `{tenant}:{key}`, so a
+  global unique is tenant-safe). Dedup is never fully off.
+
+## Webhooks & return-URL ingress
+
+A single package route ingests every gateway callback:
+
+```
+POST /payments/webhook/stripe
+```
+
+Set `STRIPE_WEBHOOK_SECRET` to your endpoint's signing secret, point Stripe at
+that URL, and the ingress guarantees:
+
+- **Signature-verified** — a bad signature returns `400` and never touches state.
+- **Deduped** — `(gateway, event_id)` is recorded, but the slot is consumed
+  **only** after a real, persisted transition.
+- **Out-of-order-safe** — a stale/older event is a no-op that still ACKs `200`
+  (no retry storm).
+- **Race-safe** — a webhook that arrives before its ledger row exists returns
+  `202` and does **not** consume the dedupe slot, so the redelivery (or reconcile)
+  applies it later.
+
+Handled Stripe events:
+`payment_intent.succeeded`, `payment_intent.processing`,
+`payment_intent.payment_failed`, `payment_intent.requires_action`,
+`payment_intent.amount_capturable_updated`, `payment_intent.canceled`,
+`checkout.session.completed`, `checkout.session.expired`,
+`charge.refunded`, `charge.refund.updated`, `charge.dispute.created`.
+Any other event type is acknowledged and ignored.
+
+Setting `webhooks.enabled=false` removes the route — confirmation then relies on
+the `ReconcilePendingPayments` poll. Full guide:
+[`docs/webhooks.md`](docs/webhooks.md).
+
+### Return-URL ingress (redirect-first gateways)
+
+Hosted-page-first gateways (Tap/PayTabs/Moyasar, PayPal approve-return)
+confirm via a browser `GET` back to the app rather than a webhook. Setting
+`webhooks.return_url_enabled=true` registers:
+
+```
+GET /payments/webhook/{gateway}/return
+```
+
+which runs the **same** verify → dedupe → advance → commit → emit pipeline as
+a webhook, reusing `WebhookController`. A `{gateway}` whose driver does not
+implement `Contracts\SupportsReturnConfirmation` returns `404`. Disabled by
+default.
+
+## Status endpoint & frontend confirm kit
+
+`config('payments.http.status_endpoint')` is an opt-in, **disabled-by-default**
+JSON endpoint (`GET {prefix}/{uuid}`) for front-end confirmation polling. It
+refuses to register unless its middleware includes an app-named auth guard
+(core never ships an unauthenticated money-data route), but **auth alone is
+not ownership**: with only the shipped `['web', 'auth']` default, any
+authenticated user can read any *other* user's payment (including a live
+`client_secret`) by uuid. For any multi-user app, add an
+ownership/authorization gate to the middleware list, e.g.
+`['web', 'auth', 'can:view,payment']` — `payments:doctor` warns
+(`status_endpoint_auth`) whenever the endpoint is enabled with the bare
+default and nothing else. Full guide, including the policy pattern:
+[`docs/status-endpoint.md`](docs/status-endpoint.md).
+
+The response body — and the exact shape the frontend kit below consumes:
+
+```json
+{
+  "uuid": "018f2e4b-...",
+  "status": "requires_action",
+  "requires_action": true,
+  "client_secret": "pi_..._secret_...",
+  "redirect_url": null,
+  "timeline": [ /* only when the opt-in 'audit' module is installed */ ]
+}
+```
+
+A zero-dependency, zero-build-step JS module and a Blade component consume
+this endpoint, published under the `payments-frontend` tag:
+
+```blade
+<x-payments::confirm :uuid="$payment->uuid" />
+```
+
+```js
+import { confirmPayment, autoBind } from '/vendor/payments/confirm.js';
+
+// Either wire it yourself…
+confirmPayment({
+    statusUrl: `/payments/status/${uuid}`,
+    onRequiresAction: (body) => stripe.confirmCardPayment(body.client_secret),
+    onSucceeded: (body) => showReceipt(body),
+    onFailed: (body) => showError(body),
+});
+
+// …or let the Blade component's data attributes drive it automatically —
+// autoBind() dispatches `payments:requires-action` / `payments:succeeded` /
+// `payments:failed` CustomEvents on the element.
+```
+
+## Scheduling
+
+Five queued jobs are the safety nets and sweeps. Register them yourself in
+your scheduler (`routes/console.php` or `app/Console/Kernel.php`), or set
+`payments.schedule.auto_register=true` (env `PAYMENTS_SCHEDULE_AUTO`) to let
+the package register them for you via `ScheduleRegistrar` (honoring an
+optional shared queue/connection and per-job cron overrides under
+`schedule.*.cron`):
+
+```php
+use Gulf\Payments\Jobs\ExpireHeldPayments;
+use Gulf\Payments\Jobs\SettleDueBalances;
+use Gulf\Payments\Jobs\ReconcilePendingPayments;
+use Gulf\Payments\Jobs\SettleDueSubscriptions;
+use Gulf\Payments\Jobs\RemindDisputeEvidence;
+
+$schedule->job(new ExpireHeldPayments)->everyFiveMinutes();
+$schedule->job(new SettleDueBalances)->hourly();
+$schedule->job(new ReconcilePendingPayments)->everyTenMinutes();
+$schedule->job(new SettleDueSubscriptions)->hourly();       // needs the 'subscriptions' module
+$schedule->job(new RemindDisputeEvidence)->daily();          // needs the 'disputes' module
+```
+
+- `ExpireHeldPayments` — voids `book_pay_later` holds past `expires_at`.
+- `SettleDueBalances` — off-session-charges `deposit_balance` rows past
+  `balance_due_at`.
+- `ReconcilePendingPayments` — polls `retrieve()` for rows stuck in an early
+  non-terminal state past `idempotency.reuse_window`; this is what makes the
+  webhook-before-initiate `202` self-heal even without a redelivery.
+- `SettleDueSubscriptions` — off-session-charges the next period of every
+  active/past-due subscription past `next_charge_at`. A no-op (zero queries)
+  when the `subscriptions` module is off; `auto_register` only schedules it
+  when the module's flag is enabled.
+- `RemindDisputeEvidence` — dispatches `DisputeEvidenceDue` for disputes whose
+  `evidence_due_at` falls within a 24-hour window. A no-op when the
+  `disputes` module is off; `auto_register` only schedules it when enabled.
+
+## Events
+
+Domain events are dispatched by the transitioner **after the DB transaction
+commits** (`DB::afterCommit`), so a listener always observes a durable ledger
+row. Each event carries the `PaymentRecord` (dispute events carry their
+`PaymentDispute` row).
+
+Lifecycle: `PaymentInitiated`, `PaymentRequiresAction`, `PaymentProcessing`,
+`PaymentAuthorized`, `PaymentCaptured`, `PaymentSucceeded`, `PaymentFailed`,
+`PaymentCanceled`, `PaymentExpired`, `PaymentRefunded`,
+`PaymentPartiallyRefunded`, `PaymentDisputed`, `PaymentBalanceCharged`,
+`PaymentBalanceSettlementExhausted`, `PaymentTransitionRejected`.
+
+Ingress / sync (audit-only, pre-transition): `WebhookReceived`,
+`WebhookUnmatched`.
+
+Opt-in-module events: `DisputeOpened`, `DisputeClosed`, `DisputeEvidenceDue`,
+`RefundCreated`, `PayoutReceived`, `ReconcileRepaired`.
+
+Attach real listeners for durable side effects — and queue them for heavy work:
+
+```php
+use Gulf\Payments\Events\PaymentSucceeded;
+
+Event::listen(PaymentSucceeded::class, function (PaymentSucceeded $event) {
+    $payment = $event->payment;            // PaymentRecord
+    Mail::to(/* … */)->queue(new ReceiptMail($payment));
+});
+```
+
+Scaffold a durable listener (never edits your `EventServiceProvider` — it only
+prints the registration line):
+
+```bash
+php artisan payments:make:listener SendReceiptEmail --event=PaymentSucceeded
+```
+
+> The builder's `on*` closures (`onCapture`/`onExpiry`/`onSucceeded`/`onFailed`/`onBalanceCharged`)
+> are **process-local sugar**: payment-scoped one-off listeners that fire only
+> for events dispatched in the *current* process (great for a synchronous
+> `pay_now` confirmation). They are **not** persisted — a capture or balance
+> settle in a later request/job will not trigger them. For durable,
+> cross-request side effects use real listeners; the domain events remain the
+> source of truth.
+
+## Testing
+
+`Payments::fake()` swaps in a `FakePaymentManager` that runs the **real** builder,
+flows and state machine against a network-free fake driver — so full flows execute
+and persist real ledger rows — and records what happened for assertions.
+
+```php
+use Gulf\Payments\Facades\Payments;
+use Gulf\Payments\Data\Money;
+
+it('charges a booking deposit and settles the balance', function () {
+    $fake = Payments::fake();
+
+    $pending = Payments::flow('deposit_balance')
+        ->deposit(Money::of('30.00', 'USD'))
+        ->balance(Money::of('70.00', 'USD'))
+        ->customer('cus_test')
+        ->paymentMethod('pm_test')
+        ->execute();
+
+    $fake->assertInitiated('deposit_balance');
+
+    Payments::settleBalance($pending->payment()->uuid());
+
+    $fake->assertBalanceSettled($pending->payment()->uuid());
+});
+```
+
+Available assertions: `assertInitiated(?string $flow = null)`,
+`assertCaptured(?string $uuid = null)`, `assertVoided(?string $uuid = null)`,
+`assertRefunded(?string $uuid = null)`, `assertBalanceSettled(?string $uuid = null)`,
+`assertSubscriptionCharged(?string $uuid = null)`, `assertNothingCharged()`, plus
+`recordedInitiations()` for custom assertions. Program declines / next-actions
+via `Payments::fake()->driver()->program(...)`, and jump past a hold/balance
+deadline in a test with `Payments::fake()->travel(days: 2)`. Full guide:
+[`docs/testing.md`](docs/testing.md).
+
+## Command reference
+
+| Command | Purpose |
+| --- | --- |
+| `payments:install` | Publish core config + migrations, install gateways, publish optional schema modules, print preset guidance. See [Installation](#installation). |
+| `payments:doctor` | Network-free health check (`--prod` adds read-only production rules, `--json`, `--strict`). Exit codes: `0` all Ok, `1` warnings, `2` errors (or warnings with `--strict`). |
+| `payments:flows` | Read-only introspection over `config('payments.flows')`: gateway, strategy, configured params, and (when the strategy implements `DescribesParams`) its declared param schema. `--flow=<name>`, `--json`. |
+| `payments:status {uuid}` | Render a payment record: status, ledger, expiry/balance, saved PM, parent/child linkage, metadata. `--json`. |
+| `payments:webhook:listen` | Prints Stripe CLI / webhook-secret / replay-curl guidance — **never** spawns a process itself. `--gateway=`, `--url=`. |
+| `payments:config:diff` | Report-only: diffs the installed package's reference `config/payments.php` against your published file, one level deep into `gateways`/`flows`. **Never writes** to your config. `--json`. |
+| `payments:backfill-refunds` | Best-effort backfill of `payment_refunds` rows from already-retained refund webhook payloads, once the `refunds` module is enabled after the fact. `--dry-run`. |
+| `payments:make:listener {name} --event=` | Scaffold a `Listeners\ScopedPaymentListener` subclass; prints (never writes) the `EventServiceProvider` registration line. |
+| `payments:make:gateway {name}` | Scaffold `Gateway`/`Installer`/`StatusMapper`/`WebhookParser` + a `DriverConformanceTest` skeleton; prints the config block + registry registration line. `--key=`, `--label=`. |
+| `payments:make:flow {name}` | Scaffold a `PaymentFlow` strategy skeleton; prints the `config('payments.flows.*')` block + `Payments::registerFlow()` line. `--strategy=`. |
+
+Every `make:*` / `config:diff` / `webhook:listen` command follows the same
+rule as the installer: **instruct, never silently rewrite** — nothing but
+`payments:install` and the `make:*` commands' own generated files ever
+touches your app's files, and even those never touch your config or
+providers.
+
+## Extending — adding a gateway
+
+A gateway is "the class named in `config('payments.gateways.<name>.driver')`",
+autowired by the container. To add one:
+
+1. **Write a driver** implementing `Gulf\Payments\Contracts\GatewayDriver` — the
+   primitives (`createIntent`, `createCheckoutSession`, `authorize`, `capture`,
+   `void`, `refund`, `retrieve`, `parseWebhook`) plus `supports(Capability)`.
+   Return `false` from `supports()` for anything the gateway can't do; a flow that
+   needs a missing capability fails at **boot** via `ConfigValidator`, not on the
+   first charge. Extend `Gulf\Payments\Gateways\AbstractGateway` for a driver
+   that only needs to implement the primitives it actually supports — every
+   other primitive already throws `UnsupportedCapability` for you, and the
+   base mixes in HTTP/retry, money-conversion and idempotency-forwarding
+   plumbing (`StripeGateway` itself predates it and is not required to extend it).
+2. **Add a config block** under `gateways`, and reference it from a `flows` entry.
+3. **(Optional) ship an `Installable`** so `payments:install` can scaffold env
+   keys and the SDK instruction.
+4. **Prove it** against `Gulf\Payments\Testing\DriverConformanceTest` — an
+   inherited CI checklist (capability honesty, status-mapping totality,
+   `parseWebhook()` determinism, `RedirectAction` well-formedness, and the
+   critical reference round-trip: the reference `initiate()` stores must be
+   matchable by `parseWebhook()` for every webhook fixture, or the row becomes
+   unreachable by webhooks despite money moving).
+
+Scaffold all of the above in one shot:
+
+```bash
+php artisan payments:make:gateway Tap --key=tap --label="Tap Payments"
+php artisan payments:make:flow InstallmentFlow --strategy=installment
+```
+
+Both commands only print (never write) the resulting config block and
+registration line — see [`docs/gateways/`](docs/gateways/) for the PayPal and
+Gulf-PSP (Tap/PayTabs/Moyasar) fit matrices these commands and
+`AbstractGateway` target.
+
+For a quick custom driver without a config class, register a factory:
+
+```php
+Payments::extend('acme', fn ($app, array $config) => new AcmeGateway($config));
+```
+
+Need bespoke orchestration? Point a flow at your own strategy class:
+
+```php
+// config/payments.php
+'flows' => [
+    'my_flow' => ['gateway' => 'stripe', 'strategy' => 'my_strategy'],
+],
+```
+
+```php
+Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
+```
+
+## Architecture
+
+- **Drivers expose primitives, not business verbs.** The product thesis is
+  orchestration; a `purchase()` driver would pre-empt decisions the engine must
+  own.
+- **Flows compose primitives.** Named PHP strategy classes selected by config —
+  correctness lives in typed, tested PHP, never a config DSL.
+- **One `PaymentStatus` enum + one state machine.** Every driver-native status
+  maps onto it, and the transition table covers every case. `Succeeded` is
+  deliberately **non-terminal** so refunds and disputes can transition.
+- **Money is `brick/money`,** wrapped in `Gulf\Payments\Data\Money`, so 3-decimal
+  Gulf currencies and zero-decimal currencies are always correct — no hand-rolled
+  exponent tables.
+- **An owned `payments` ledger** with an amount ledger
+  (`amount_authorized`/`captured`/`refunded`) behind a swappable
+  `PaymentRepository`, plus a `payment_webhook_events` dedupe table, and ten
+  opt-in modules layered on with additive, nullable columns/tables — never a
+  breaking migration.
+- **DB-unique idempotency** is the source of truth — a single-column unique index
+  on `idempotency_key` (tenant-namespaced by the manager), with per-attempt keys
+  for off-session retries.
+- **Config supplies data, never logic.** Presets are a merge floor, not
+  generated code; `payments:config:diff` / `payments:make:*` only ever print —
+  they never silently rewrite your config or providers.
+
+## What's not in v1
+
+The architecture supports these; they are intentionally deferred rather than
+half-shipped. See [`docs/known-limitations.md`](docs/known-limitations.md) for the
+full list **plus the operational caveats** of shipped features (off-module events
+consume the dedupe slot with no dispute/payout backfill yet; vaulted-card detail
+columns are identity-only; a `Processing` off-session renewal waits for a
+`Succeeded` observation before advancing the schedule).
+
+- **Real PayPal / Gulf-PSP (Tap/PayTabs/Moyasar) drivers.** `docs/gateways/`
+  are fit-matrix design docs proving the frozen `GatewayDriver` contract needs
+  no new primitive for either — the driver classes themselves are a v2 (or
+  community) contribution.
+- **`payments:backfill-disputes` / `payments:backfill-payouts`.** The refunds
+  backfill precedent (retained webhook payloads → opt-in table) generalizes
+  directly; not yet built.
+- **Vault enrichment.** `payment_methods` already carries `brand`/`last4`/
+  `exp_month`/`exp_year`/`fingerprint` columns, but the opportunistic upsert
+  only populates identity (`gateway`, `gateway_reference`) today — populating
+  card details from the gateway response is v2.
+- **First-class marketplace/split payments.** `Capability::Transfer` /
+  `SupportsTransfers` is deferred until a second gateway exists to prove the
+  abstraction isn't Stripe-Connect-shaped; today `gatewayOptions` on
+  `FlowContext` is the (documented, unportable) escape hatch — see
+  [`docs/recipes/marketplace-destination-charges.md`](docs/recipes/marketplace-destination-charges.md).
+- **FX / multi-currency ledger columns.** Every amount is stored in its
+  charged currency; a presented-vs-settled FX pair is v2.
+- **A Tier-B (double-entry) ledger.** The opt-in `ledger` module today is a
+  Tier-A transaction audit trail (`payment_transactions`) alongside the
+  aggregate `payments` ledger, not full double-entry bookkeeping.
+
+## License
+
+MIT — see [LICENSE.md](LICENSE.md).

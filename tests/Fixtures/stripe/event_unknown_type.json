@@ -1,0 +1,12 @@
+{
+    "id": "evt_unknown_000000000001",
+    "object": "event",
+    "type": "customer.subscription.created",
+    "created": 1700000000,
+    "data": {
+        "object": {
+            "id": "sub_0000000000000001",
+            "object": "subscription"
+        }
+    }
+}

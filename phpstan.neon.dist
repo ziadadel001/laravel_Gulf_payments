@@ -1,0 +1,16 @@
+includes:
+    - vendor/larastan/larastan/extension.neon
+
+parameters:
+    level: 8
+
+    paths:
+        - src
+        # Reusable test doubles/fixtures — analysed so the consumer-facing traits
+        # (Concerns\HasPayments/Payable) have a real usage site under L8.
+        - tests/Support
+
+    # PHPStan 2.x reports missing generic/iterable value types by default; we
+    # annotate array shapes in docblocks instead of widening, so keep level 8
+    # honest with no baseline.
+    treatPhpDocTypesAsCertain: false

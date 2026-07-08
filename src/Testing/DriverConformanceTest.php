@@ -1,0 +1,343 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Gulf\Payments\Testing;
+
+use Gulf\Payments\Contracts\GatewayDriver;
+use Gulf\Payments\Data\FlowContext;
+use Gulf\Payments\Enums\Capability;
+use Gulf\Payments\Enums\PaymentStatus;
+use Gulf\Payments\Exceptions\UnmappedGatewayStatus;
+use Gulf\Payments\Exceptions\UnsupportedCapability;
+use Gulf\Payments\PaymentsServiceProvider;
+use Orchestra\Testbench\TestCase;
+
+/**
+ * The published, driver-conformance Pest/PHPUnit kit (Wave 4 item A).
+ *
+ * Turns "add a gateway" from bespoke QA into an inherited CI checklist. A
+ * concrete gateway package (built-in or third-party) extends this class,
+ * implements the abstract hooks below, and inherits every assertion for
+ * free — including the CRITICAL reference round-trip check that would have
+ * caught the Wave-3 hosted-checkout `cs_...` keying bug (WAVE3_AUDIT.txt
+ * follow-up #1): a row keyed on whatever initiate()/wrap produced MUST be
+ * matchable by parseWebhook() for every webhook fixture, or the row is
+ * permanently unreachable by webhooks despite money having moved.
+ *
+ * This base class extends Orchestra\Testbench\TestCase rather than plain
+ * PHPUnit\Framework\TestCase: conformance assertions are pure driver-level
+ * primitive/parseWebhook() calls (no database, no queue, no HTTP kernel), but
+ * the package's OWN exception factories (UnsupportedCapability::for(),
+ * UnmappedGatewayStatus::for()) resolve translated messages via the
+ * Laravel `trans()` helper, which needs a booted container. A concrete test
+ * still only needs to build a network-free GatewayDriver instance (a
+ * stubbed SDK client, a fake, ...) — nothing here talks to a database or the
+ * network.
+ *
+ * Every hook is deliberately permissive: a driver that discloses no
+ * unsupported capability (Stripe, FakeGatewayDriver — both "fullest
+ * featured" drivers) simply returns an empty disclaimedCapabilities() list,
+ * and the "disclaimed capability must throw" half of the honesty assertion
+ * runs zero iterations rather than being forced to fabricate a fake gap.
+ */
+abstract class DriverConformanceTest extends TestCase
+{
+    /**
+     * @return array<int, class-string>
+     */
+    protected function getPackageProviders($app): array
+    {
+        return [
+            PaymentsServiceProvider::class,
+        ];
+    }
+
+    /**
+     * Build a fresh, network-free GatewayDriver instance. Called once per
+     * assertion (and once per fixture inside the round-trip test) so no
+     * state leaks between checks.
+     */
+    abstract protected function makeDriver(): GatewayDriver;
+
+    /**
+     * Capability => zero-argument closure invoking the ONE driver primitive
+     * that capability gates, against a driver built via makeDriver() (each
+     * closure receives the driver instance). The closure must be entirely
+     * network-free (stub the SDK/HTTP client backing makeDriver()) and must
+     * not itself throw for a capability the driver claims to support.
+     *
+     * Only include capabilities your driver can probe this way without a live
+     * network call — capabilities with no direct 1:1 primitive (e.g.
+     * ThreeDSecure, OffSession, NativeIdempotency, Webhooks, NativeEventDedup,
+     * PartialCapture, PartialRefund) are legitimately omitted; supports()
+     * honesty for those is out of this kit's scope.
+     *
+     * @return array<string, \Closure(GatewayDriver): mixed>
+     */
+    abstract protected function capabilityProbes(): array;
+
+    /**
+     * Capability::name values (a subset of capabilityProbes()' keys) the
+     * driver is expected to DISCLAIM — supports() must return false and
+     * invoking the mapped probe must throw UnsupportedCapability. Return []
+     * when the driver supports everything it is probed for (Stripe and
+     * FakeGatewayDriver both do today).
+     *
+     * @return list<string>
+     */
+    abstract protected function disclaimedCapabilities(): array;
+
+    /**
+     * Fixtures proving status-mapping TOTALITY: every entry's native value
+     * must resolve, via mapNativeStatus(), to the paired PaymentStatus.
+     *
+     * @return list<array{native: mixed, expected: PaymentStatus}>
+     */
+    abstract protected function statusFixtures(): array;
+
+    /**
+     * Resolve one native status representation (whatever shape your driver's
+     * status fixtures use) to a PaymentStatus, throwing UnmappedGatewayStatus
+     * for anything unrecognized. Concrete classes typically delegate to their
+     * driver's own status-mapper class.
+     */
+    abstract protected function mapNativeStatus(mixed $native): PaymentStatus;
+
+    /**
+     * A native status value GUARANTEED unrecognized by mapNativeStatus(), used
+     * to prove the unknown-status path throws rather than silently defaulting.
+     */
+    abstract protected function unknownNativeStatus(): mixed;
+
+    /**
+     * Fixtures proving parseWebhook() DETERMINISM: parsing the identical raw
+     * bytes twice must yield the identical NormalizedEvent::$eventId both
+     * times (the dedupe-unique-index contract).
+     *
+     * @return list<array{payload: string, headers: array<string, mixed>}>
+     */
+    abstract protected function determinismFixtures(): array;
+
+    /**
+     * The CRITICAL round-trip fixtures (WAVE3_AUDIT.txt follow-up #1). Each
+     * entry names the primitive that "initiates" a row (createIntent /
+     * createCheckoutSession / authorize), the FlowContext to call it with, and
+     * a callable that — given the reference the initiator ACTUALLY produced —
+     * builds the raw webhook payload bytes. The kit then asserts
+     * parseWebhook() of that payload resolves to the SAME reference.
+     *
+     * Building the payload from the initiator's own returned reference (not a
+     * hand-typed literal) is what makes this a genuine round-trip check
+     * rather than two independently-plausible-looking constants.
+     *
+     * $headers may be a plain array (when it does not depend on the payload
+     * bytes) OR a closure(string $payload): array — needed by gateways whose
+     * signature header is computed FROM the final payload bytes (Stripe's
+     * HMAC), which are only known once $payload has resolved the stored
+     * reference into concrete JSON.
+     *
+     * @return list<array{
+     *     initiator: 'createIntent'|'createCheckoutSession'|'authorize',
+     *     context: FlowContext,
+     *     payload: \Closure(string $storedReference): string,
+     *     headers?: array<string, mixed>|\Closure(string $payload): array<string, mixed>,
+     * }>
+     */
+    abstract protected function webhookFixtures(): array;
+
+    /**
+     * Assertion 1 — supports() honesty: a claimed capability's probe must not
+     * throw UnsupportedCapability; a disclaimed capability's probe must.
+     */
+    final public function test_supports_honesty(): void
+    {
+        $probes = $this->capabilityProbes();
+        $disclaimed = $this->disclaimedCapabilities();
+
+        if ($probes === []) {
+            self::markTestSkipped('No capabilityProbes() registered for this driver.');
+        }
+
+        foreach ($probes as $capabilityName => $probe) {
+            $driver = $this->makeDriver();
+            $capability = $this->capabilityByName($capabilityName);
+            $supported = $driver->supports($capability);
+
+            if (in_array($capabilityName, $disclaimed, true)) {
+                self::assertFalse(
+                    $supported,
+                    "Driver::supports(Capability::{$capabilityName}) must be false — it is listed in disclaimedCapabilities().",
+                );
+
+                try {
+                    $probe($driver);
+                    self::fail("Invoking the {$capabilityName} primitive on a driver that disclaims it must throw UnsupportedCapability.");
+                } catch (UnsupportedCapability) {
+                    $this->addToAssertionCount(1);
+                }
+
+                continue;
+            }
+
+            self::assertTrue(
+                $supported,
+                "Driver::supports(Capability::{$capabilityName}) must be true — it is probed as a CLAIMED capability.",
+            );
+
+            try {
+                $probe($driver);
+            } catch (UnsupportedCapability $e) {
+                self::fail("Driver claims to support {$capabilityName} (supports() === true) but its primitive threw UnsupportedCapability: {$e->getMessage()}");
+            }
+        }
+    }
+
+    /**
+     * Assertion 2 — status-mapping totality: every fixture maps to its
+     * expected PaymentStatus.
+     */
+    final public function test_status_mapping_totality(): void
+    {
+        $fixtures = $this->statusFixtures();
+        self::assertNotSame([], $fixtures, 'statusFixtures() must not be empty.');
+
+        foreach ($fixtures as $i => $fixture) {
+            $mapped = $this->mapNativeStatus($fixture['native']);
+
+            self::assertSame(
+                $fixture['expected'],
+                $mapped,
+                "statusFixtures()[{$i}] did not map to the expected PaymentStatus.",
+            );
+        }
+    }
+
+    /**
+     * Assertion 2b — an unrecognized native status throws UnmappedGatewayStatus
+     * rather than silently defaulting to a guessed PaymentStatus.
+     */
+    final public function test_unknown_status_throws_unmapped_gateway_status(): void
+    {
+        try {
+            $this->mapNativeStatus($this->unknownNativeStatus());
+            self::fail('mapNativeStatus() must throw UnmappedGatewayStatus for unknownNativeStatus().');
+        } catch (UnmappedGatewayStatus) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    /**
+     * Assertion 3 — parseWebhook() determinism: parsing the SAME raw bytes
+     * twice yields the IDENTICAL eventId both times.
+     */
+    final public function test_parse_webhook_is_deterministic(): void
+    {
+        $fixtures = $this->determinismFixtures();
+        self::assertNotSame([], $fixtures, 'determinismFixtures() must not be empty.');
+
+        foreach ($fixtures as $i => $fixture) {
+            $driver = $this->makeDriver();
+            $first = $driver->parseWebhook($fixture['payload'], $fixture['headers']);
+            $second = $driver->parseWebhook($fixture['payload'], $fixture['headers']);
+
+            self::assertNotNull($first, "determinismFixtures()[{$i}]: first parseWebhook() call returned null.");
+            self::assertNotNull($second, "determinismFixtures()[{$i}]: second parseWebhook() call returned null.");
+            self::assertSame(
+                $first->eventId,
+                $second->eventId,
+                "determinismFixtures()[{$i}]: parsing identical bytes twice produced different eventId values — the dedupe unique index would not collapse a redelivery.",
+            );
+        }
+    }
+
+    /**
+     * Assertion 4 — RedirectAction well-formedness: whenever a webhook fixture
+     * (or a probe) surfaces a RedirectAction, it must carry a non-empty url OR
+     * a non-empty clientSecret (never neither — a next-action a consumer
+     * cannot act on), and $method must be a real HTTP verb.
+     */
+    final public function test_redirect_actions_are_well_formed(): void
+    {
+        $fixtures = $this->webhookFixtures();
+        self::assertNotSame([], $fixtures, 'webhookFixtures() must not be empty.');
+
+        foreach ($fixtures as $i => $fixture) {
+            $driver = $this->makeDriver();
+            $response = $driver->{$fixture['initiator']}($fixture['context']);
+            $action = $response->action();
+
+            if ($action === null) {
+                // No next-action for this fixture (e.g. a plain confirmed
+                // charge) — nothing to check, but still count as tested so a
+                // driver whose fixtures never surface a RedirectAction
+                // doesn't leave this test "risky" (no assertions performed).
+                $this->addToAssertionCount(1);
+
+                continue;
+            }
+
+            self::assertTrue(
+                $action->url !== '' || ($action->clientSecret !== null && $action->clientSecret !== ''),
+                "webhookFixtures()[{$i}]: RedirectAction has neither a url nor a clientSecret — a consumer cannot act on it.",
+            );
+            self::assertContains(
+                strtoupper($action->method),
+                ['GET', 'POST'],
+                "webhookFixtures()[{$i}]: RedirectAction::\$method must be GET or POST.",
+            );
+        }
+    }
+
+    /**
+     * Assertion 5 — CRITICAL reference round-trip (WAVE3_AUDIT.txt follow-up
+     * #1): for every webhook fixture, the reference initiate()/wrap ACTUALLY
+     * produced must be matchable by parseWebhook() of the corresponding raw
+     * event bytes. This is the exact invariant that a hosted-checkout row
+     * keyed on `cs_...` (no payment_intent yet) but a webhook parser that only
+     * ever resolves to `pi_...` would violate — the row becomes permanently
+     * unreachable by every subsequent webhook despite money moving.
+     */
+    final public function test_reference_round_trip_is_matchable_by_parse_webhook(): void
+    {
+        $fixtures = $this->webhookFixtures();
+        self::assertNotSame([], $fixtures, 'webhookFixtures() must not be empty.');
+
+        foreach ($fixtures as $i => $fixture) {
+            $driver = $this->makeDriver();
+            $response = $driver->{$fixture['initiator']}($fixture['context']);
+            $storedReference = $response->gatewayReference();
+
+            self::assertNotNull(
+                $storedReference,
+                "webhookFixtures()[{$i}]: {$fixture['initiator']}() produced no gatewayReference to round-trip against.",
+            );
+
+            $payload = ($fixture['payload'])($storedReference);
+            $headers = $fixture['headers'] ?? [];
+            $headers = $headers instanceof \Closure ? $headers($payload) : $headers;
+            $event = $driver->parseWebhook($payload, $headers);
+
+            self::assertNotNull(
+                $event,
+                "webhookFixtures()[{$i}]: parseWebhook() returned null for a payload built from the driver's OWN stored reference ({$storedReference}) — this row would be permanently unmatched by every webhook.",
+            );
+            self::assertSame(
+                $storedReference,
+                $event->gatewayReference,
+                "webhookFixtures()[{$i}]: parseWebhook()'s gatewayReference ({$event->gatewayReference}) does not match the reference {$fixture['initiator']}()/wrap produced ({$storedReference}) — the exact class of bug that leaves a row unreachable by webhooks (WAVE3_AUDIT.txt follow-up #1).",
+            );
+        }
+    }
+
+    private function capabilityByName(string $name): Capability
+    {
+        foreach (Capability::cases() as $capability) {
+            if ($capability->name === $name) {
+                return $capability;
+            }
+        }
+
+        throw new \InvalidArgumentException("Unknown Capability::{$name}.");
+    }
+}
