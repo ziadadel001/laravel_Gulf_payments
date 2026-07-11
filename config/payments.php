@@ -152,6 +152,11 @@ return [
         // Stripe Connect "acct_..." identity + mirrors the account.* onboarding
         // state. Publish with `payments:install --with=connected_accounts`.
         'connected_accounts' => env('PAYMENTS_SCHEMA_CONNECTED_ACCOUNTS', false),
+        // v2.0.0 Wave 5 (Money movement): records platform->connected-account
+        // transfers (tr_) + their reversals (trr_) for reconciliation. The
+        // money-movement half of separate charges + transfers. Publish with
+        // `payments:install --with=transfers`.
+        'transfers' => env('PAYMENTS_SCHEMA_TRANSFERS', false),
     ],
 
     /*

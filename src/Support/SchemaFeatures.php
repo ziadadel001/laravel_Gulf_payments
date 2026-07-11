@@ -46,6 +46,7 @@ final class SchemaFeatures
         'fees' => 'payment_fees',
         'subscriptions' => 'payment_subscriptions',
         'connected_accounts' => 'payment_connected_accounts',
+        'transfers' => 'payment_transfers',
     ];
 
     /**

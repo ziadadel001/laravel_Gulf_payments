@@ -23,9 +23,11 @@ use Gulf\Payments\Enums\RefundReason;
  * frozen refund() primitive), and moves the ledger through the transitioner.
  *
  * The Connect verbs (->refundApplicationFee(), ->reverseTransfer(),
- * ->onConnectedAccount()) set flags/overrides that ride into the RefundRequest;
- * they are dormant plumbing this wave (Edge 2 supplies the persisted account
- * context) but ->onConnectedAccount() is the explicit escape hatch already.
+ * ->onConnectedAccount()) are LIVE (v2.0.0 Wave 5): they select a row of the
+ * refund-on-connect matrix (RefundManager::resolveRefundOnConnect) that derives the
+ * exact Stripe params. ->refundApplicationFee() is TRI-STATE — unset lets the matrix
+ * apply its default (true for direct/destination, false for separate), an explicit
+ * value is respected. See docs/connect/refunds-on-connect.md for the full matrix.
  */
 final class RefundBuilder
 {
@@ -35,7 +37,13 @@ final class RefundBuilder
 
     private ?string $chargeReference = null;
 
-    private bool $refundApplicationFee = false;
+    /**
+     * TRI-STATE (R-REFUND-SEMANTIC): null = UNSET (the refund-on-connect matrix
+     * supplies its ratified default — true for direct/destination, false for
+     * separate/platform); an EXPLICIT true/false set via refundApplicationFee() is
+     * RESPECTED and never overridden by the matrix.
+     */
+    private ?bool $refundApplicationFee = null;
 
     private bool $reverseTransfer = false;
 
@@ -93,8 +101,17 @@ final class RefundBuilder
     }
 
     /**
-     * Connect: also refund the platform application fee (fr_). Dormant until
-     * Edge 2 threads the account context; a no-op on a plain platform charge.
+     * Connect (LIVE — refund-on-connect matrix): also refund the platform
+     * application fee (fr_) alongside this refund.
+     *
+     * TRI-STATE: leaving this UNSET lets the matrix apply its ratified DEFAULT —
+     * TRUE for a DIRECT charge (->onConnectedAccount() / a persisted
+     * connected_account_id) and for a DESTINATION charge (->reverseTransfer()), and
+     * FALSE for a SEPARATE / plain platform charge. Calling this with an EXPLICIT
+     * value is RESPECTED and never overridden — ->refundApplicationFee(false) on a
+     * direct/destination refund KEEPS the platform fee (a legitimate policy for a
+     * customer-fault refund; this is also Stripe's own API default). A no-op on a
+     * plain platform charge that has no application fee.
      */
     public function refundApplicationFee(bool $refund = true): self
     {
@@ -104,8 +121,13 @@ final class RefundBuilder
     }
 
     /**
-     * Connect: also reverse the destination transfer (trr_) for a destination
-     * charge. Dormant until Edge 2; never set for a direct charge (no transfer).
+     * Connect (LIVE — refund-on-connect matrix): also reverse the destination
+     * transfer (trr_) for a DESTINATION charge, clawing the transferred funds back
+     * from the connected account. Setting this selects the DESTINATION row of the
+     * matrix (reverse_transfer=true on the PLATFORM, NO Stripe-Account header) and,
+     * by default, ALSO refunds the application fee (see refundApplicationFee()).
+     * NEVER set for a direct charge (the funds are the seller's — there is no
+     * platform transfer to reverse); use it ONLY when the pi_ is on the platform.
      */
     public function reverseTransfer(bool $reverse = true): self
     {
@@ -115,9 +137,13 @@ final class RefundBuilder
     }
 
     /**
-     * Connect: create the refund UNDER a connected account (the Stripe-Account
-     * header, for direct charges). Explicit override for when Edge 2's persisted
-     * payments.connected_account_id column is not present yet.
+     * Connect (LIVE — refund-on-connect matrix): create the refund UNDER a
+     * connected account (the Stripe-Account header) for a DIRECT charge whose pi_
+     * lives on that account. Selects the DIRECT row of the matrix
+     * (stripe_account=acct_ + refund_application_fee default true, no
+     * reverse_transfer). Use this when the persisted payments.connected_account_id
+     * is absent or you are refunding a charge the package did not create the row
+     * for; when the column IS set, the matrix resolves DIRECT automatically.
      */
     public function onConnectedAccount(string $accountReference): self
     {
@@ -181,7 +207,8 @@ final class RefundBuilder
         return $this->chargeReference;
     }
 
-    public function refundApplicationFeeValue(): bool
+    /** null = UNSET (matrix supplies the default); true/false = explicit override. */
+    public function refundApplicationFeeValue(): ?bool
     {
         return $this->refundApplicationFee;
     }

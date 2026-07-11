@@ -120,6 +120,12 @@ final class StripeStatusMapper
             'refund.created', 'refund.updated', 'refund.failed' => PaymentStatus::Processing,
             'charge.dispute.created', 'charge.dispute.updated', 'charge.dispute.closed' => PaymentStatus::Disputed,
             'payout.paid', 'payout.failed', 'payout.updated' => PaymentStatus::Processing,
+            // WAVE 5 (Money movement): transfer.created/reversed/updated are a SIDE
+            // BRANCH (payout-class precedent) — WebhookController routes them to
+            // TransferSync and they NEVER reach the transitioner, so the nominal
+            // Processing here is an inert placeholder purely to satisfy
+            // NormalizedEvent's non-nullable $status (like payout.*).
+            'transfer.created', 'transfer.reversed', 'transfer.updated' => PaymentStatus::Processing,
             // WAVE 2 (customers/save_card): setup_intent.* are MAINLINE — they run
             // through the transitioner exactly like payment_intent.* (the save_card
             // row is keyed on the seti_, so findByReference(seti_) matches).

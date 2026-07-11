@@ -8,10 +8,13 @@ use Gulf\Payments\Contracts\GatewayDriver;
 use Gulf\Payments\Contracts\ManagesCustomers;
 use Gulf\Payments\Contracts\SupportsConnectedAccounts;
 use Gulf\Payments\Contracts\SupportsConnectedAccountScoping;
+use Gulf\Payments\Contracts\SupportsPayouts;
 use Gulf\Payments\Contracts\SupportsRefundManagement;
 use Gulf\Payments\Contracts\SupportsSetupIntents;
+use Gulf\Payments\Contracts\SupportsTransfers;
 use Gulf\Payments\Data\AccountLink;
 use Gulf\Payments\Data\AccountLinkRequest;
+use Gulf\Payments\Data\ApplicationFeeQuery;
 use Gulf\Payments\Data\ConnectAccountQuery;
 use Gulf\Payments\Data\ConnectAccountRequest;
 use Gulf\Payments\Data\ConnectAccountUpdate;
@@ -23,10 +26,13 @@ use Gulf\Payments\Data\GatewayResponse;
 use Gulf\Payments\Data\Money;
 use Gulf\Payments\Data\NormalizedEvent;
 use Gulf\Payments\Data\PaymentMethodResult;
+use Gulf\Payments\Data\PayoutQuery;
 use Gulf\Payments\Data\RedirectAction;
 use Gulf\Payments\Data\RefundDetail;
 use Gulf\Payments\Data\RefundQuery;
 use Gulf\Payments\Data\RefundRequest;
+use Gulf\Payments\Data\TransferQuery;
+use Gulf\Payments\Data\TransferRequest;
 use Gulf\Payments\Enums\AccountLinkType;
 use Gulf\Payments\Enums\ActionType;
 use Gulf\Payments\Enums\Capability;
@@ -44,8 +50,26 @@ use Gulf\Payments\Exceptions\PaymentDeclinedException;
  * Each primitive can be PROGRAMMED with an explicit GatewayResponse or a Closure
  * (throwing, e.g. a PaymentDeclinedException, to exercise the decline path).
  */
-final class FakeGatewayDriver implements GatewayDriver, ManagesCustomers, SupportsConnectedAccounts, SupportsConnectedAccountScoping, SupportsRefundManagement, SupportsSetupIntents
+final class FakeGatewayDriver implements GatewayDriver, ManagesCustomers, SupportsConnectedAccounts, SupportsConnectedAccountScoping, SupportsPayouts, SupportsRefundManagement, SupportsSetupIntents, SupportsTransfers
 {
+    /**
+     * WAVE 5 (Money movement): in-memory transfer ledger keyed on the tr_ id so a
+     * reverseTransfer() accumulates amount_reversed CUMULATIVELY across a
+     * partial-then-full reversal (mirroring Stripe's Transfer.amount_reversed),
+     * letting TransferSync derive the correct per-transition DELTA + TransferReversed
+     * amount on the API path.
+     *
+     * @var array<string, array{amount: int, currency: string, reversed: int, obj: array<string, mixed>}>
+     */
+    private array $transferLedger = [];
+
+    /**
+     * WAVE 5: the LAST connected-account reference a payout op (create/list/retrieve)
+     * was scoped to, recorded so a test can assert the acct-scoping the driver saw.
+     * Null before any payout op.
+     */
+    public ?string $lastPayoutAccount = null;
+
     /**
      * Programmed responses per primitive: a GatewayResponse or a
      * callable(FlowContext|string, ?Money): GatewayResponse.
@@ -762,6 +786,185 @@ final class FakeGatewayDriver implements GatewayDriver, ManagesCustomers, Suppor
             raw: $decoded,
             connectedAccountId: $account,
         );
+    }
+
+    // --- v2.0.0 Wave 5: transfers (SupportsTransfers) -------------------------
+    // Deterministic + programmable via program('createTransfer'|'reverseTransfer'|
+    // 'retrieveTransfer'|'listTransfers', ...). createTransfer echoes a tr_ shaped
+    // like Stripe's Transfer object; reverseTransfer accumulates amount_reversed in
+    // the in-memory ledger so partial-then-full reversal accounting is exact.
+
+    public function createTransfer(TransferRequest $request): GatewayResponse
+    {
+        if ($programmed = $this->resolveProgrammed('createTransfer', $request)) {
+            return $programmed;
+        }
+
+        $reference = 'tr_fake_'.substr(md5(
+            $request->destinationAccount.'|'.($request->sourceTransaction ?? '').'|'.($request->transferGroup ?? '').'|'.$request->amount->minorUnits().'|'.$request->currency
+        ), 0, 16);
+
+        $object = [
+            'id' => $reference,
+            'object' => 'transfer',
+            'amount' => $request->amount->minorUnits(),
+            'currency' => strtolower($request->currency),
+            'amount_reversed' => 0,
+            'destination' => $request->destinationAccount,
+            'transfer_group' => $request->transferGroup,
+            'source_transaction' => $request->sourceTransaction,
+            'metadata' => $request->metadata,
+        ];
+
+        $this->transferLedger[$reference] = [
+            'amount' => $request->amount->minorUnits(),
+            'currency' => $request->currency,
+            'reversed' => 0,
+            'obj' => $object,
+        ];
+
+        return new GatewayResponse(gatewayReference: $reference, raw: $object);
+    }
+
+    public function reverseTransfer(string $transferRef, ?Money $amount = null): GatewayResponse
+    {
+        if ($programmed = $this->resolveProgrammed('reverseTransfer', $transferRef, $amount)) {
+            return $programmed;
+        }
+
+        $entry = $this->transferLedger[$transferRef] ?? [
+            'amount' => $amount?->minorUnits() ?? 0,
+            'currency' => $amount?->currency() ?? 'USD',
+            'reversed' => 0,
+            'obj' => ['id' => $transferRef, 'object' => 'transfer', 'currency' => strtolower($amount?->currency() ?? 'USD')],
+        ];
+
+        $delta = $amount?->minorUnits() ?? max(0, $entry['amount'] - $entry['reversed']);
+        $entry['reversed'] += $delta;
+
+        $object = $entry['obj'];
+        $object['amount'] = $entry['amount'];
+        $object['amount_reversed'] = $entry['reversed'];
+        $entry['obj'] = $object;
+
+        $this->transferLedger[$transferRef] = $entry;
+
+        return new GatewayResponse(gatewayReference: $transferRef, raw: $object);
+    }
+
+    public function retrieveTransfer(string $transferRef): GatewayResponse
+    {
+        if ($programmed = $this->resolveProgrammed('retrieveTransfer', $transferRef)) {
+            return $programmed;
+        }
+
+        $object = $this->transferLedger[$transferRef]['obj'] ?? ['id' => $transferRef, 'object' => 'transfer'];
+
+        return new GatewayResponse(gatewayReference: $transferRef, raw: $object);
+    }
+
+    public function listTransfers(TransferQuery $query): GatewayResponse
+    {
+        if ($programmed = $this->resolveProgrammed('listTransfers', $query)) {
+            return $programmed;
+        }
+
+        $data = array_values(array_map(
+            static fn (array $entry): array => $entry['obj'],
+            $this->transferLedger,
+        ));
+
+        return new GatewayResponse(raw: ['data' => $data, 'has_more' => false]);
+    }
+
+    // --- v2.0.0 Wave 5: payouts + application-fee refunds (SupportsPayouts) ----
+    // Deterministic + programmable. Each payout op records the acct it was scoped
+    // to in $lastPayoutAccount so a test can assert acct-scoping; refundApplicationFee
+    // echoes an fr_ carrying the parent fee_ + the refunded amount.
+
+    public function createPayout(string $connectedAccountRef, Money $amount): GatewayResponse
+    {
+        $this->lastPayoutAccount = $connectedAccountRef;
+
+        if ($programmed = $this->resolveProgrammed('createPayout', $connectedAccountRef, $amount)) {
+            return $programmed;
+        }
+
+        $reference = 'po_fake_'.substr(md5($connectedAccountRef.'|'.$amount->minorUnits().'|'.$amount->currency()), 0, 16);
+
+        return new GatewayResponse(
+            gatewayReference: $reference,
+            raw: [
+                'id' => $reference,
+                'object' => 'payout',
+                'amount' => $amount->minorUnits(),
+                'currency' => strtolower($amount->currency()),
+                'status' => 'pending',
+                'connected_account' => $connectedAccountRef,
+            ],
+        );
+    }
+
+    public function listPayouts(string $connectedAccountRef, PayoutQuery $query): GatewayResponse
+    {
+        $this->lastPayoutAccount = $connectedAccountRef;
+
+        if ($programmed = $this->resolveProgrammed('listPayouts', $connectedAccountRef, $query)) {
+            return $programmed;
+        }
+
+        return new GatewayResponse(raw: ['data' => [], 'has_more' => false]);
+    }
+
+    public function retrievePayout(string $connectedAccountRef, string $payoutRef): GatewayResponse
+    {
+        $this->lastPayoutAccount = $connectedAccountRef;
+
+        if ($programmed = $this->resolveProgrammed('retrievePayout', $connectedAccountRef, $payoutRef)) {
+            return $programmed;
+        }
+
+        return new GatewayResponse(
+            gatewayReference: $payoutRef,
+            raw: [
+                'id' => $payoutRef,
+                'object' => 'payout',
+                'amount' => 0,
+                'currency' => 'usd',
+                'status' => 'paid',
+                'connected_account' => $connectedAccountRef,
+            ],
+        );
+    }
+
+    public function refundApplicationFee(string $applicationFeeRef, ?Money $amount = null): GatewayResponse
+    {
+        if ($programmed = $this->resolveProgrammed('refundApplicationFee', $applicationFeeRef, $amount)) {
+            return $programmed;
+        }
+
+        $money = $amount ?? Money::ofMinor(0, 'USD');
+        $reference = 'fr_fake_'.substr(md5($applicationFeeRef.'|'.$money->minorUnits()), 0, 16);
+
+        return new GatewayResponse(
+            gatewayReference: $reference,
+            raw: [
+                'id' => $reference,
+                'object' => 'fee_refund',
+                'fee' => $applicationFeeRef,
+                'amount' => $money->minorUnits(),
+                'currency' => strtolower($money->currency()),
+            ],
+        );
+    }
+
+    public function listApplicationFees(ApplicationFeeQuery $query): GatewayResponse
+    {
+        if ($programmed = $this->resolveProgrammed('listApplicationFees', $query)) {
+            return $programmed;
+        }
+
+        return new GatewayResponse(raw: ['data' => [], 'has_more' => false]);
     }
 
     /**

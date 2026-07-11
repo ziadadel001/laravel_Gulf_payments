@@ -8,11 +8,14 @@ use Gulf\Payments\Contracts\GatewayDriver;
 use Gulf\Payments\Contracts\ManagesCustomers;
 use Gulf\Payments\Contracts\SupportsConnectedAccounts;
 use Gulf\Payments\Contracts\SupportsConnectedAccountScoping;
+use Gulf\Payments\Contracts\SupportsPayouts;
 use Gulf\Payments\Contracts\SupportsRefundManagement;
 use Gulf\Payments\Contracts\SupportsSetupIntents;
+use Gulf\Payments\Contracts\SupportsTransfers;
 use Gulf\Payments\Data\AccountLink;
 use Gulf\Payments\Data\AccountLinkRequest;
 use Gulf\Payments\Data\Address;
+use Gulf\Payments\Data\ApplicationFeeQuery;
 use Gulf\Payments\Data\ConnectAccountQuery;
 use Gulf\Payments\Data\ConnectAccountRequest;
 use Gulf\Payments\Data\ConnectAccountUpdate;
@@ -23,10 +26,13 @@ use Gulf\Payments\Data\GatewayResponse;
 use Gulf\Payments\Data\Money;
 use Gulf\Payments\Data\NormalizedEvent;
 use Gulf\Payments\Data\PaymentMethodResult;
+use Gulf\Payments\Data\PayoutQuery;
 use Gulf\Payments\Data\RedirectAction;
 use Gulf\Payments\Data\RefundDetail;
 use Gulf\Payments\Data\RefundQuery;
 use Gulf\Payments\Data\RefundRequest;
+use Gulf\Payments\Data\TransferQuery;
+use Gulf\Payments\Data\TransferRequest;
 use Gulf\Payments\Enums\AccountLinkType;
 use Gulf\Payments\Enums\Capability;
 use Gulf\Payments\Enums\ChargeModel;
@@ -37,15 +43,19 @@ use Gulf\Payments\Exceptions\GatewaySdkMissing;
 use Gulf\Payments\Exceptions\UnsupportedCapability;
 use Stripe\Account as StripeAccount;
 use Stripe\AccountLink as StripeAccountLink;
+use Stripe\ApplicationFee as StripeApplicationFee;
+use Stripe\ApplicationFeeRefund as StripeApplicationFeeRefund;
 use Stripe\Checkout\Session as CheckoutSession;
 use Stripe\Customer as StripeCustomer;
 use Stripe\Exception\ApiErrorException;
 use Stripe\PaymentIntent;
 use Stripe\PaymentMethod as StripePaymentMethod;
+use Stripe\Payout as StripePayout;
 use Stripe\Refund;
 use Stripe\SetupIntent;
 use Stripe\StripeClient;
 use Stripe\StripeObject;
+use Stripe\Transfer as StripeTransfer;
 
 /**
  * The Stripe implementation of the frozen GatewayDriver contract (SPEC §6.1).
@@ -61,7 +71,7 @@ use Stripe\StripeObject;
  * FlowContext key is non-empty; when idempotency is disabled the manager passes
  * '' and this driver omits the header entirely.
  */
-final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsConnectedAccounts, SupportsConnectedAccountScoping, SupportsRefundManagement, SupportsSetupIntents
+final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsConnectedAccounts, SupportsConnectedAccountScoping, SupportsPayouts, SupportsRefundManagement, SupportsSetupIntents, SupportsTransfers
 {
     /**
      * The pinned Stripe API version. Unpinned packages break silently when
@@ -781,6 +791,260 @@ final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsCo
     public function parseConnectWebhook(string $payload, array $headers): ?NormalizedEvent
     {
         return (new StripeWebhookParser($this->config, $this->status))->parseConnect($payload, $headers);
+    }
+
+    // --- v2.0.0 Wave 5: transfers (SupportsTransfers) -------------------------
+    // Money movement PLATFORM -> connected account. Every transfer op is issued
+    // with the PLATFORM key and NO Stripe-Account header (the transfer's
+    // `destination` addresses the connected account instead). Each op catches
+    // ApiErrorException -> StripeErrorMapper. The lossless envelope carries the
+    // untouched Stripe Transfer object; the ConnectManager re-projects it and
+    // TransferSync upserts the payment_transfers row.
+
+    public function createTransfer(TransferRequest $request): GatewayResponse
+    {
+        $this->requireTransfers();
+
+        try {
+            $params = array_filter([
+                'amount' => $request->amount->minorUnits(),
+                'currency' => strtolower($request->currency),
+                'destination' => $request->destinationAccount,
+                'source_transaction' => $request->sourceTransaction,
+                'transfer_group' => $request->transferGroup,
+                'metadata' => $request->metadata !== [] ? $request->metadata : null,
+            ], static fn (mixed $value): bool => $value !== null);
+
+            return $this->wrapTransfer($this->stripe->transfers->create($params));
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    public function reverseTransfer(string $transferRef, ?Money $amount = null): GatewayResponse
+    {
+        $this->requireTransfers();
+
+        try {
+            $params = [];
+            if ($amount !== null) {
+                $params['amount'] = $amount->minorUnits();
+            }
+
+            // Create the reversal (trr_), then RE-READ the parent transfer so the
+            // returned envelope carries the UPDATED amount_reversed — the reversal
+            // object itself does not, and TransferSync derives the reversal DELTA +
+            // the TransferReversed amount from the transfer's cumulative
+            // amount_reversed. A transfer is platform-scoped, so no header rides.
+            $this->stripe->transfers->createReversal($transferRef, $params);
+
+            return $this->wrapTransfer($this->stripe->transfers->retrieve($transferRef, []));
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    public function retrieveTransfer(string $transferRef): GatewayResponse
+    {
+        $this->requireTransfers();
+
+        try {
+            return $this->wrapTransfer($this->stripe->transfers->retrieve($transferRef, []));
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    public function listTransfers(TransferQuery $query): GatewayResponse
+    {
+        $this->requireTransfers();
+
+        try {
+            $params = array_filter([
+                'destination' => $query->destinationAccount,
+                'transfer_group' => $query->transferGroup,
+                'limit' => $query->limit,
+                'starting_after' => $query->startingAfter,
+            ], static fn (mixed $value): bool => $value !== null);
+
+            $collection = $this->stripe->transfers->all($params);
+
+            $data = [];
+            foreach ($collection->data as $transfer) {
+                if ($transfer instanceof StripeTransfer) {
+                    $data[] = $transfer->toArray();
+                }
+            }
+
+            return new GatewayResponse(raw: ['data' => $data, 'has_more' => (bool) ($collection->has_more ?? false)]);
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    // --- v2.0.0 Wave 5: payouts + application-fee refunds (SupportsPayouts) ----
+    // A payout acts on a CONNECTED account, so it carries the "acct_..." reference
+    // and rides the Stripe-Account header on the PLATFORM key (requestOptions('',
+    // $acct) — no idempotency key, header only). The application-fee ops are
+    // PLATFORM-scoped (no header). Each op catches ApiErrorException ->
+    // StripeErrorMapper.
+
+    public function createPayout(string $connectedAccountRef, Money $amount): GatewayResponse
+    {
+        $this->requirePayouts();
+
+        try {
+            $payout = $this->stripe->payouts->create(
+                ['amount' => $amount->minorUnits(), 'currency' => strtolower($amount->currency())],
+                $this->requestOptions('', $connectedAccountRef),
+            );
+
+            return $this->wrapPayout($payout);
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    public function listPayouts(string $connectedAccountRef, PayoutQuery $query): GatewayResponse
+    {
+        $this->requirePayouts();
+
+        try {
+            $params = array_filter([
+                'limit' => $query->limit,
+                'starting_after' => $query->startingAfter,
+            ], static fn (mixed $value): bool => $value !== null);
+
+            $collection = $this->stripe->payouts->all($params, $this->requestOptions('', $connectedAccountRef));
+
+            $data = [];
+            foreach ($collection->data as $payout) {
+                if ($payout instanceof StripePayout) {
+                    $data[] = $payout->toArray();
+                }
+            }
+
+            return new GatewayResponse(raw: ['data' => $data, 'has_more' => (bool) ($collection->has_more ?? false)]);
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    public function retrievePayout(string $connectedAccountRef, string $payoutRef): GatewayResponse
+    {
+        $this->requirePayouts();
+
+        try {
+            return $this->wrapPayout(
+                $this->stripe->payouts->retrieve($payoutRef, [], $this->requestOptions('', $connectedAccountRef)),
+            );
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    public function refundApplicationFee(string $applicationFeeRef, ?Money $amount = null): GatewayResponse
+    {
+        $this->requirePayouts();
+
+        try {
+            $params = [];
+            if ($amount !== null) {
+                $params['amount'] = $amount->minorUnits();
+            }
+
+            // PLATFORM-scoped (application fees live on the platform) — NO header.
+            $refund = $this->stripe->applicationFees->createRefund($applicationFeeRef, $params);
+
+            return $this->wrapApplicationFeeRefund($refund);
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    public function listApplicationFees(ApplicationFeeQuery $query): GatewayResponse
+    {
+        $this->requirePayouts();
+
+        try {
+            $params = array_filter([
+                'charge' => $query->charge,
+                'limit' => $query->limit,
+                'starting_after' => $query->startingAfter,
+            ], static fn (mixed $value): bool => $value !== null);
+
+            $collection = $this->stripe->applicationFees->all($params);
+
+            $data = [];
+            foreach ($collection->data as $fee) {
+                if ($fee instanceof StripeApplicationFee) {
+                    $data[] = $fee->toArray();
+                }
+            }
+
+            return new GatewayResponse(raw: ['data' => $data, 'has_more' => (bool) ($collection->has_more ?? false)]);
+        } catch (ApiErrorException $e) {
+            throw $this->errors->map($e);
+        }
+    }
+
+    /**
+     * Gate a transfer op on Capability::Transfers (Stripe's supports() is
+     * unconditionally true, so this never throws for Stripe but keeps the
+     * interface contract explicit — the requireConnectedAccounts precedent).
+     */
+    private function requireTransfers(): void
+    {
+        if (! $this->supports(Capability::Transfers)) {
+            throw UnsupportedCapability::for($this->name(), Capability::Transfers);
+        }
+    }
+
+    /**
+     * Gate a payout / application-fee-refund op on Capability::Payouts.
+     */
+    private function requirePayouts(): void
+    {
+        if (! $this->supports(Capability::Payouts)) {
+            throw UnsupportedCapability::for($this->name(), Capability::Payouts);
+        }
+    }
+
+    /**
+     * Wrap a Stripe Transfer (create / reverse-then-reretrieve / retrieve / all
+     * element) into the lossless GatewayResponse envelope keyed on the tr_ id.
+     */
+    private function wrapTransfer(StripeTransfer $transfer): GatewayResponse
+    {
+        return new GatewayResponse(
+            gatewayReference: (string) $transfer->id,
+            raw: $transfer->toArray(),
+        );
+    }
+
+    /**
+     * Wrap a Stripe Payout (create / retrieve / all element) into the lossless
+     * GatewayResponse envelope keyed on the po_ id.
+     */
+    private function wrapPayout(StripePayout $payout): GatewayResponse
+    {
+        return new GatewayResponse(
+            gatewayReference: (string) $payout->id,
+            raw: $payout->toArray(),
+        );
+    }
+
+    /**
+     * Wrap a Stripe ApplicationFeeRefund (fr_) into the lossless GatewayResponse
+     * envelope keyed on its fr_ id; the raw carries the parent application fee id
+     * (`fee`) the ConnectManager re-projects into Data\ApplicationFeeRefund.
+     */
+    private function wrapApplicationFeeRefund(StripeApplicationFeeRefund $refund): GatewayResponse
+    {
+        return new GatewayResponse(
+            gatewayReference: (string) $refund->id,
+            raw: $refund->toArray(),
+        );
     }
 
     /**

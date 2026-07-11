@@ -138,8 +138,12 @@ it('publishes every module with --full and is idempotent', function (): void {
 
     foreach (['payment_customers', 'payment_methods', 'payment_refunds', 'payment_disputes',
         'payment_line_items', 'payment_transactions', 'payment_status_transitions',
-        'payment_payouts', 'payment_fees'] as $table) {
-        expect($names->filter(fn (string $n): bool => str_contains($n, $table)))->toHaveCount(1);
+        'payment_payouts', 'payment_fees', 'payment_transfers'] as $table) {
+        // Match the base create migration specifically — the fees/payouts modules
+        // ALSO ship additive Wave-5 ALTER migrations (add_refunded_amount_to_payment_fees,
+        // add_connected_account_id_to_payment_payouts) whose filenames also contain
+        // the table name, so a bare str_contains would over-count them.
+        expect($names->filter(fn (string $n): bool => str_contains($n, 'create_'.$table.'_table')))->toHaveCount(1);
     }
 
     // A second --full run publishes nothing new (idempotent base-name matcher).

@@ -296,6 +296,14 @@ final class StripeWebhookParser
             return $object['id'];
         }
 
+        // WAVE 5 (Money movement): a Transfer object (transfer.created/reversed/
+        // updated) has no payment_intent — key on its own "tr_..." id.
+        // WebhookController's transfer-class SIDE BRANCH routes these to TransferSync
+        // BEFORE findByReference, so this reference never keys a payments row.
+        if ($type === 'transfer' && isset($object['id']) && is_string($object['id'])) {
+            return $object['id'];
+        }
+
         return null;
     }
 
