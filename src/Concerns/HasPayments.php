@@ -26,6 +26,15 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
 trait HasPayments
 {
     /**
+     * The save_card flow's strategy name (v2.0.0 Wave 2). A save_card row is a
+     * zero-amount card-vaulting ledger row (Fable change 1) — it MUST NOT read as a
+     * paid charge, so it is EXCLUDED from isPaid()'s paid-state check and from the
+     * totalPaid() paid-sum aggregate. Additive-safe: a v1 install has no such rows,
+     * so `flow != 'save_card'` matches every row and behavior is byte-identical.
+     */
+    private const SAVE_CARD_FLOW = 'save_card';
+
+    /**
      * Every payment ledger row for this subject. Unordered by default —
      * payment() below picks the latest explicitly.
      *
@@ -63,7 +72,13 @@ trait HasPayments
      */
     public function isPaid(): bool
     {
-        $payment = $this->payment();
+        // Fable change 1: a zero-amount save_card row must NOT read as paid, so the
+        // paid-state check is evaluated against the latest NON-save_card payment.
+        /** @var Payment|null $payment */
+        $payment = $this->payments()
+            ->where('flow', '!=', self::SAVE_CARD_FLOW)
+            ->latest('id')
+            ->first();
 
         if ($payment === null) {
             return false;
@@ -81,7 +96,14 @@ trait HasPayments
      */
     public function isPaymentPending(): bool
     {
-        $payment = $this->payment();
+        // Fable change 1 (isPaid parity): a zero-amount save_card row moves no
+        // money, so it must not read as a pending payment. Mirror isPaid() and
+        // evaluate terminality against the latest NON-save_card row.
+        /** @var Payment|null $payment */
+        $payment = $this->payments()
+            ->where('flow', '!=', self::SAVE_CARD_FLOW)
+            ->latest('id')
+            ->first();
 
         if ($payment === null) {
             return false;
@@ -91,11 +113,12 @@ trait HasPayments
     }
 
     /**
-     * Sum of amount_captured across every payment row for this subject.
+     * Sum of amount_captured across this subject's payment rows. Fable change 1:
+     * save_card rows (zero-amount card vaulting) are EXCLUDED from the paid-sum.
      */
     public function totalPaid(): Money
     {
-        return $this->sumLedger(static fn (Payment $payment): Money => $payment->amountCaptured());
+        return $this->sumLedger(static fn (Payment $payment): Money => $payment->amountCaptured(), excludeSaveCard: true);
     }
 
     /**
@@ -109,9 +132,15 @@ trait HasPayments
     /**
      * @param  Closure(Payment): Money  $column
      */
-    private function sumLedger(Closure $column): Money
+    private function sumLedger(Closure $column, bool $excludeSaveCard = false): Money
     {
-        $payments = $this->payments()->get();
+        $query = $this->payments();
+
+        if ($excludeSaveCard) {
+            $query->where('flow', '!=', self::SAVE_CARD_FLOW);
+        }
+
+        $payments = $query->get();
 
         if ($payments->isEmpty()) {
             return Money::ofMinor(0, (string) config('payments.money.default_currency', 'USD'));

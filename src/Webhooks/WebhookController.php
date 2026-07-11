@@ -9,6 +9,7 @@ use Gulf\Payments\Contracts\Metrics;
 use Gulf\Payments\Contracts\PaymentFlow;
 use Gulf\Payments\Contracts\PaymentRecord;
 use Gulf\Payments\Contracts\PaymentRepository;
+use Gulf\Payments\Contracts\SupportsConnectedAccounts;
 use Gulf\Payments\Contracts\SupportsReturnConfirmation;
 use Gulf\Payments\Data\Money;
 use Gulf\Payments\Data\NormalizedEvent;
@@ -17,9 +18,12 @@ use Gulf\Payments\Events\WebhookUnmatched;
 use Gulf\Payments\Exceptions\WebhookSignatureException;
 use Gulf\Payments\GatewayManager;
 use Gulf\Payments\Models\WebhookEvent;
+use Gulf\Payments\Services\ConnectedAccountSync;
+use Gulf\Payments\Services\CustomerSync;
 use Gulf\Payments\Services\DisputeSync;
 use Gulf\Payments\Services\PayoutSync;
 use Gulf\Payments\Services\RefundSync;
+use Gulf\Payments\Services\VaultSync;
 use Gulf\Payments\State\PaymentTransitioner;
 use Gulf\Payments\Support\NullMetrics;
 use Gulf\Payments\Support\PaymentsLogger;
@@ -145,10 +149,50 @@ final class WebhookController
     }
 
     /**
+     * v2.0.0 Wave 3 (Connect ingress): the SEPARATE connect webhook stream. A
+     * driver that implements the OPTIONAL SupportsConnectedAccounts side-interface
+     * parses the body against the SEPARATE connect signing secret (NOT the main
+     * parseWebhook / webhook secret — dual-secret-on-one-route was REJECTED), and
+     * the resulting NormalizedEvent carries the acct_ in $connectedAccountId. A
+     * driver without the interface yields 404 (the frozen GatewayDriver contract
+     * is untouched). This then REUSES ingest() VERBATIM so the entire §5.4 pipeline
+     * is preserved: the acct_ folds into the acct-prefixed dedupe key
+     * (claimDedupeSlot), and account.* events route payout-class-style to
+     * ConnectedAccountSync (never the transitioner). The route only registers when
+     * connect.webhook_secret is non-empty AND webhooks are enabled.
+     */
+    public function connect(Request $request, string $gateway): Response
+    {
+        $driver = $this->gateways->gateway($gateway);
+
+        if (! $driver instanceof SupportsConnectedAccounts) {
+            // This gateway has no connect stream — there is no connect ingress.
+            return new Response('Not Found', Response::HTTP_NOT_FOUND);
+        }
+
+        try {
+            $event = $driver->parseConnectWebhook($request->getContent(), $request->headers->all());
+        } catch (WebhookSignatureException) {
+            $this->meter('payments.connect.signature_failed', ['gateway' => $gateway]);
+            $this->logger?->warning('payments.connect.signature_failed', ['gateway' => $gateway]);
+
+            return new Response('Invalid signature', Response::HTTP_BAD_REQUEST);
+        }
+
+        if ($event === null) {
+            $this->meter('payments.connect.ignored', ['gateway' => $gateway]);
+
+            return new Response('Ignored', Response::HTTP_OK);
+        }
+
+        return $this->ingest($gateway, $event, $driver);
+    }
+
+    /**
      * The shared §5.4 apply pipeline for a normalized event — reused VERBATIM by
-     * both the webhook POST (__invoke) and the return GET (return()): audit event
-     * → payout-class routing → one DB transaction of
-     * findByReference / claim-dedupe / advance / applyEventResult.
+     * the webhook POST (__invoke), the return GET (return()), and the connect POST
+     * (connect()): audit event → connect/payout-class routing → one DB transaction
+     * of findByReference / claim-dedupe / advance / applyEventResult.
      */
     private function ingest(string $gateway, NormalizedEvent $event, GatewayDriver $driver): Response
     {
@@ -164,6 +208,18 @@ final class WebhookController
         // ingress even for events that end up unmatched or stale.
         $this->events->dispatch(new WebhookReceived($gateway, $event));
 
+        // WAVE 3 (Connect): account.updated / account.application.deauthorized are a
+        // SIDE BRANCH (payout-class precedent) — they carry NO payments row to
+        // advance, so they route to ConnectedAccountSync and NEVER reach
+        // findByReference / the transitioner. Claim-first (gateway, event_id) — the
+        // stored id is acct-prefixed (see claimDedupeSlot) so the SAME evt_ id under
+        // two different accounts never collides, while a same-account redelivery
+        // dedupes. The 202-no-consume guarantee for genuine PAYMENT events is
+        // untouched (an account.* event never enters that path).
+        if ($this->isConnectAccountEvent($event->type)) {
+            return $this->handleConnectAccountEvent($gateway, $event);
+        }
+
         // WAVE 2 item D: payout/fee events (payout.paid/failed/updated) carry NO
         // payment_intent reference at all — a payout aggregates many charges, so
         // there is no payments row to findByReference() against. Route these
@@ -171,6 +227,16 @@ final class WebhookController
         // OWN (gateway, event_id) dedupe slot for idempotent redelivery.
         if ($this->isPayoutClassEvent($event->type)) {
             return $this->handlePayoutClassEvent($gateway, $event);
+        }
+
+        // WAVE 2 (customers/vault): customer.* (cus_) and payment_method.* (pm_)
+        // are a SIDE BRANCH — they carry NO payments row to advance, so they route
+        // to CustomerSync/VaultSync and NEVER reach findByReference / the
+        // transitioner. Claim-first (gateway, event_id) exactly like payout.*, so
+        // the 202-no-consume guarantee for genuine PAYMENT events is untouched
+        // (a customer/PM event never enters that path).
+        if ($this->isCustomerClassEvent($event->type)) {
+            return $this->handleCustomerClassEvent($gateway, $event);
         }
 
         /** @var Response $response */
@@ -234,6 +300,20 @@ final class WebhookController
             // stop — the dedupe slot is already claimed above.
             if ($this->isDisputeOnlyEvent($event->type)) {
                 $this->container->make(DisputeSync::class)->sync($gateway, $record, $event);
+
+                return new Response('OK', Response::HTTP_OK);
+            }
+
+            // WAVE 1 (v2.0.0, refunds): refund.created/updated/failed and
+            // charge.refund.updated are refund-LIFECYCLE events — they must NEVER
+            // reach the transitioner's status apply (charge.refunded remains the
+            // sole ledger-UP authority below). Route them to RefundSync::syncLifecycle
+            // (which upserts the refund row and, on a failed/canceled reversal,
+            // decrements amount_refunded THROUGH the transitioner) and stop — the
+            // dedupe slot is already claimed above, so this is dedupe-first and
+            // still a 200. Exact isDisputeOnlyEvent precedent.
+            if ($this->isRefundLifecycleEvent($event->type)) {
+                $this->container->make(RefundSync::class)->syncLifecycle($gateway, $record, $event);
 
                 return new Response('OK', Response::HTTP_OK);
             }
@@ -319,6 +399,75 @@ final class WebhookController
     }
 
     /**
+     * WAVE 2 (customers/vault): the customer-class SIDE BRANCH — mirrors
+     * handlePayoutClassEvent(). Claims the (gateway, event_id) dedupe slot FIRST so
+     * a redelivery no-ops (never double-writes CustomerSync/VaultSync rows), then
+     * routes customer.* to CustomerSync and payment_method.* to VaultSync. It NEVER
+     * findByReference()s a payments row and NEVER touches the transitioner. The
+     * tenant is resolved from the current TenantResolver (null single-tenant) —
+     * platform customers are account-local in v2.0.0.
+     */
+    private function handleCustomerClassEvent(string $gateway, NormalizedEvent $event): Response
+    {
+        /** @var Response $response */
+        $response = DB::transaction(function () use ($gateway, $event): Response {
+            if (! $this->claimDedupeSlot($gateway, $event)) {
+                $this->meter('payments.webhook.duplicate', ['gateway' => $gateway]);
+                $this->logger?->info('payments.webhook.duplicate', [
+                    'gateway' => $gateway,
+                    'event_id' => $event->eventId,
+                ]);
+
+                return new Response('Duplicate', Response::HTTP_OK);
+            }
+
+            $tenantId = $this->gateways->currentTenantId();
+
+            if (str_starts_with($event->type, 'customer.')) {
+                $this->container->make(CustomerSync::class)->syncFromWebhook($gateway, $event, $tenantId);
+            } else {
+                $this->container->make(VaultSync::class)->syncFromWebhook($gateway, $event, $tenantId);
+            }
+
+            return new Response('OK', Response::HTTP_OK);
+        });
+
+        return $response;
+    }
+
+    /**
+     * WAVE 3 (Connect): the account-class SIDE BRANCH — mirrors
+     * handlePayoutClassEvent / handleCustomerClassEvent. Claims the (gateway,
+     * event_id) dedupe slot FIRST (with the acct-prefixed stored id) so a
+     * redelivery no-ops, then routes the account.* event to ConnectedAccountSync.
+     * It NEVER findByReference()s a payments row and NEVER touches the transitioner.
+     * The tenant is resolved from the current TenantResolver (null single-tenant).
+     */
+    private function handleConnectAccountEvent(string $gateway, NormalizedEvent $event): Response
+    {
+        /** @var Response $response */
+        $response = DB::transaction(function () use ($gateway, $event): Response {
+            if (! $this->claimDedupeSlot($gateway, $event)) {
+                $this->meter('payments.webhook.duplicate', ['gateway' => $gateway]);
+                $this->logger?->info('payments.webhook.duplicate', [
+                    'gateway' => $gateway,
+                    'event_id' => $event->eventId,
+                    'connected_account' => $event->connectedAccountId,
+                ]);
+
+                return new Response('Duplicate', Response::HTTP_OK);
+            }
+
+            $this->container->make(ConnectedAccountSync::class)
+                ->syncFromWebhook($gateway, $event, $this->gateways->currentTenantId());
+
+            return new Response('OK', Response::HTTP_OK);
+        });
+
+        return $response;
+    }
+
+    /**
      * WAVE 2 item A/D: upsert every refund entry findable in the event's
      * data.object (a bare Refund object for charge.refund.updated, or the
      * refunds.data[] list carried by the Charge object for charge.refunded).
@@ -351,9 +500,24 @@ final class WebhookController
         return $type === 'charge.dispute.updated' || $type === 'charge.dispute.closed';
     }
 
+    /**
+     * WAVE 1 (refunds): the refund-lifecycle events routed to the
+     * RefundSync::syncLifecycle side branch (never the transitioner). Note
+     * charge.refund.updated moved HERE from isRefundEvent this wave — only
+     * charge.refunded (the absolute ledger-UP authority) stays on the main
+     * transitioner path.
+     */
+    private function isRefundLifecycleEvent(string $type): bool
+    {
+        return $type === 'refund.created'
+            || $type === 'refund.updated'
+            || $type === 'refund.failed'
+            || $type === 'charge.refund.updated';
+    }
+
     private function isRefundEvent(string $type): bool
     {
-        return $type === 'charge.refunded' || $type === 'charge.refund.updated';
+        return $type === 'charge.refunded';
     }
 
     private function isPayoutClassEvent(string $type): bool
@@ -362,18 +526,66 @@ final class WebhookController
     }
 
     /**
+     * WAVE 2 (customers/vault): the customer-class side-branch types —
+     * customer.created/updated/deleted (cus_) + payment_method.attached/detached/
+     * automatically_updated (pm_). setup_intent.* is deliberately NOT here: it is
+     * MAINLINE (a save_card row keyed on the seti_ is advanced by the transitioner
+     * exactly like a payment_intent.*).
+     */
+    private function isCustomerClassEvent(string $type): bool
+    {
+        return $type === 'customer.created'
+            || $type === 'customer.updated'
+            || $type === 'customer.deleted'
+            || $type === 'payment_method.attached'
+            || $type === 'payment_method.detached'
+            || $type === 'payment_method.automatically_updated';
+    }
+
+    /**
+     * WAVE 3 (Connect): the account-class connect events consumed this wave.
+     * account.updated upserts the local mirror; account.application.deauthorized
+     * stamps deauthorized_at. Other connect event classes (transfer, payout, pi_
+     * and charge events on the connect stream) have NO handler in Wave 3 and fall
+     * to the existing unmatched/ignored path (safe — no connect charges exist yet).
+     */
+    private function isConnectAccountEvent(string $type): bool
+    {
+        return $type === 'account.updated'
+            || $type === 'account.application.deauthorized';
+    }
+
+    /**
      * Atomically claim the (gateway, event_id) dedupe slot via insertOrIgnore.
      * Returns true when THIS delivery inserted the row (affected === 1), false
      * when a concurrent/prior delivery already owns it. The payload is redacted
      * (F4) before persistence so no PII/PAN is stored at rest.
+     *
+     * WAVE 3 (Connect): the STORED event_id is acct-prefixed for a connect-stream
+     * event ("$acct:$evt") and the raw evt_ id otherwise. This is ZERO core
+     * migration — the (gateway, event_id) unique still holds — and the ONLY change
+     * is the inserted VALUE: the SAME evt_ id delivered under two different
+     * connected accounts composes two DISTINCT stored ids (both processed), while a
+     * same-account redelivery composes the identical string and dedupes on the
+     * unique. Platform (main-stream) events carry connectedAccountId === null and
+     * store the raw evt_ id BYTE-IDENTICALLY to before this wave.
      */
     private function claimDedupeSlot(string $gateway, NormalizedEvent $event): bool
     {
         $now = now();
 
+        // Treat an EMPTY-STRING connectedAccountId the same as null so a custom
+        // driver that passes "" yields the bare $evt (platform byte-identity),
+        // never a ":$evt" compose. Stripe's parser already coerces "" -> null, so
+        // its behaviour is byte-identical; the genuine non-empty case (the ratified
+        // "$acct:$evt" compose) is unchanged.
+        $storedEventId = $event->connectedAccountId !== null && $event->connectedAccountId !== ''
+            ? $event->connectedAccountId.':'.$event->eventId
+            : $event->eventId;
+
         $affected = WebhookEvent::query()->insertOrIgnore([
             'gateway' => $gateway,
-            'event_id' => $event->eventId,
+            'event_id' => $storedEventId,
             'type' => $event->type,
             'payload' => json_encode($this->redactor->redact($event->raw)),
             'processed_at' => $now,

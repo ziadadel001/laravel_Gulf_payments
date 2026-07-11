@@ -148,6 +148,30 @@ return [
         'payouts' => env('PAYMENTS_SCHEMA_PAYOUTS', false),
         'fees' => env('PAYMENTS_SCHEMA_FEES', false),
         'subscriptions' => env('PAYMENTS_SCHEMA_SUBSCRIPTIONS', false),
+        // v2.0.0 Wave 3 (Connect ACCOUNTS): maps a local owner to its per-gateway
+        // Stripe Connect "acct_..." identity + mirrors the account.* onboarding
+        // state. Publish with `payments:install --with=connected_accounts`.
+        'connected_accounts' => env('PAYMENTS_SCHEMA_CONNECTED_ACCOUNTS', false),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Customers
+    |--------------------------------------------------------------------------
+    |
+    | Behavior of the optional customers module (Payments::customers()).
+    |
+    | 'auto_resolve' (default false, opt-in): when true, a flow builder whose
+    | ->for($owner) subject uses Concerns\HasGatewayCustomer and already has a
+    | gateway customer ("cus_...") has that reference threaded into the charge
+    | automatically when the builder set no explicit ->customer(). With it false
+    | (the default) ->for() semantics are byte-identical to v2.0 — a charge never
+    | silently attaches a customer you did not name. Requires the customers module.
+    |
+    */
+
+    'customers' => [
+        'auto_resolve' => env('PAYMENTS_CUSTOMERS_AUTO_RESOLVE', false),
     ],
 
     /*
@@ -300,6 +324,15 @@ return [
             'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
             'api_version' => env('STRIPE_API_VERSION'),
             'timeout' => env('STRIPE_TIMEOUT', 30),
+
+            // v2.0.0 Wave 3 (Connect): the SEPARATE signing secret for the Stripe
+            // Connect webhook stream (Dashboard → Connect webhooks). It is DISTINCT
+            // from webhook_secret above. When empty the POST {prefix}/{gateway}/connect
+            // route does not register (payments:doctor warns if the connected_accounts
+            // module is on but this is unset).
+            'connect' => [
+                'webhook_secret' => env('STRIPE_CONNECT_WEBHOOK_SECRET'),
+            ],
         ],
 
         // 'paypal' => ['driver' => PayPalGateway::class, ...],
@@ -371,6 +404,20 @@ return [
             'strategy' => 'recurring',
             'params' => [
                 'off_session' => true,
+            ],
+        ],
+
+        // "Save a card for later." (v2.0.0 Wave 2.) Tokenize a payment method
+        // against a customer with NO money movement, via a Stripe SetupIntent.
+        // The row is amount 0, keyed on the seti_. Reached via
+        // Payments::customers()->saveCard($ownerOrCus, [...]).
+        'save_card' => [
+            'gateway' => 'stripe',
+            'strategy' => 'save_card',
+            'params' => [
+                'usage' => 'off_session',
+                'confirmation' => 'automatic',
+                'sca' => 'required',
             ],
         ],
 

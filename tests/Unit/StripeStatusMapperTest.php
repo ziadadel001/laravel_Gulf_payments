@@ -67,6 +67,12 @@ dataset('event_types', [
     ['checkout.session.expired', PaymentStatus::Expired],
     ['charge.refunded', PaymentStatus::Refunded],
     ['charge.refund.updated', PaymentStatus::Refunded],
+    // WAVE 1 (v2.0.0, refunds): refund-lifecycle events recognized as inert
+    // placeholders (Processing) — WebhookController routes them to
+    // RefundSync::syncLifecycle, never the transitioner.
+    ['refund.created', PaymentStatus::Processing],
+    ['refund.updated', PaymentStatus::Processing],
+    ['refund.failed', PaymentStatus::Processing],
     ['charge.dispute.created', PaymentStatus::Disputed],
     // WAVE 2: recognized so the parser surfaces these instead of dropping them;
     // WebhookController routes them to DisputeSync/PayoutSync INSTEAD of the
@@ -77,6 +83,12 @@ dataset('event_types', [
     ['payout.paid', PaymentStatus::Processing],
     ['payout.failed', PaymentStatus::Processing],
     ['payout.updated', PaymentStatus::Processing],
+    // WAVE 2 (save_card): setup_intent.* are mainline (transitioner-applied).
+    ['setup_intent.succeeded', PaymentStatus::Succeeded],
+    ['setup_intent.setup_failed', PaymentStatus::Failed],
+    ['setup_intent.requires_action', PaymentStatus::RequiresAction],
+    ['setup_intent.canceled', PaymentStatus::Canceled],
+    ['setup_intent.processing', PaymentStatus::Processing],
 ]);
 
 it('maps every documented webhook event type', function (string $type, PaymentStatus $expected) {
@@ -85,4 +97,12 @@ it('maps every documented webhook event type', function (string $type, PaymentSt
 
 it('returns null for an unrecognized webhook event type', function () {
     expect($this->mapper->fromEventType('customer.subscription.created'))->toBeNull();
+});
+
+it('IGNORES setup_intent.created (null, like payment_intent.created) — Fable finding 2', function () {
+    // Mapping setup_intent.created to Processing would advance a save_card row
+    // Created -> Processing before confirmation, making the later
+    // setup_intent.requires_action an illegal processing -> requires_action edge.
+    expect($this->mapper->fromEventType('setup_intent.created'))->toBeNull()
+        ->and($this->mapper->fromEventType('payment_intent.created'))->toBeNull();
 });

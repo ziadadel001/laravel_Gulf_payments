@@ -58,6 +58,16 @@ interface PaymentRecord
 
     public function tenantId(): ?string;
 
+    /**
+     * The Stripe Connect "acct_..." identity a DIRECT charge was created against
+     * (the module-optional payments.connected_account_id column), or null. Null on
+     * every no-connect and DESTINATION-charge row, and null whenever the
+     * connected_accounts module column has not been published. Direct-charge
+     * follow-ups (capture/void/refund/retrieve/reconcile) read it to replay the
+     * Stripe-Account header on the platform api_key. (v2.0.0 Wave 4.)
+     */
+    public function connectedAccountId(): ?string;
+
     // --- Monotonic webhook guard ---
 
     public function lastEventAt(): ?\DateTimeInterface;

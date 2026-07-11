@@ -48,6 +48,7 @@ use Illuminate\Support\Carbon;
  * @property ?string $saved_payment_method
  * @property ?string $customer_reference
  * @property ?int $parent_id
+ * @property ?string $connected_account_id
  */
 class Payment extends Model implements PaymentRecord
 {
@@ -478,6 +479,36 @@ class Payment extends Model implements PaymentRecord
     public function setParentId(int|string|null $parentId): void
     {
         $this->parent_id = $parentId === null ? null : (int) $parentId;
+    }
+
+    /**
+     * The direct-charge connected-account identity (opt-in connected_accounts
+     * module column). PER-CALL hasColumn-guarded: on a table lacking the column
+     * (module un-published) this reads null rather than raising a missing-column
+     * error, mirroring PaymentConnectedAccount::isDeauthorized (R1 lesson). Null
+     * on no-connect and DESTINATION-charge rows; set only for DIRECT charges.
+     */
+    public function connectedAccountId(): ?string
+    {
+        if (! $this->connectedAccountIdColumnExists()) {
+            return null;
+        }
+
+        $value = $this->connected_account_id;
+
+        return $value === null ? null : (string) $value;
+    }
+
+    /**
+     * Whether the opt-in payments.connected_account_id column has been published
+     * (connected_accounts module). Probed per call so a partial/un-migrated table
+     * degrades to null rather than fataling.
+     */
+    private function connectedAccountIdColumnExists(): bool
+    {
+        return $this->getConnection()
+            ->getSchemaBuilder()
+            ->hasColumn($this->getTable(), 'connected_account_id');
     }
 
     // --- Factory -------------------------------------------------------------

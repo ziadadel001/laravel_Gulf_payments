@@ -36,6 +36,29 @@ final class StripeStatusMapper
     }
 
     /**
+     * Map a Stripe SetupIntent.status to a PaymentStatus (v2.0.0 Wave 2 — the
+     * save_card flow). A SetupIntent moves NO money, so there is no
+     * requires_capture in its vocabulary; every other token mirrors the
+     * PaymentIntent map so a save_card row traverses ONLY pre-existing state-
+     * machine edges (Created -> RequiresAction/Processing/Failed -> Succeeded).
+     *
+     * @param  array<string, mixed>  $context
+     *
+     * @throws UnmappedGatewayStatus
+     */
+    public function fromSetupIntentStatus(string $status, array $context = []): PaymentStatus
+    {
+        return match ($status) {
+            'requires_payment_method', 'requires_confirmation' => PaymentStatus::Created,
+            'requires_action' => PaymentStatus::RequiresAction,
+            'processing' => PaymentStatus::Processing,
+            'succeeded' => PaymentStatus::Succeeded,
+            'canceled' => PaymentStatus::Canceled,
+            default => throw UnmappedGatewayStatus::for('stripe', $status, $context),
+        };
+    }
+
+    /**
      * Map a Stripe Checkout Session.status to a PaymentStatus. checkout.session
      * is deliberately non-terminal — the money-moved truth is the linked
      * payment_intent.succeeded, so 'complete' maps to Processing.
@@ -71,6 +94,16 @@ final class StripeStatusMapper
      *  - payout.* events have no payment to apply to at all, so Processing is
      *    used purely as an inert placeholder to satisfy NormalizedEvent's
      *    non-nullable $status.
+     *
+     * WAVE 1 (v2.0.0, refunds): the refund LIFECYCLE events refund.created/updated/
+     * failed are recognized here (nominal placeholder Processing, exactly like
+     * payout.*) so the parser surfaces a NormalizedEvent instead of dropping them.
+     * charge.refund.updated keeps its historical Refunded mapping but is likewise
+     * NEVER applied to a payment now: WebhookController routes all four
+     * (refund.created/updated/failed + charge.refund.updated) through the
+     * isRefundLifecycleEvent side branch to RefundSync::syncLifecycle, so these
+     * statuses are inert placeholders. Only charge.refunded still moves the ledger
+     * UP through the transitioner (its absolute amount_refunded authority).
      */
     public function fromEventType(string $eventType): ?PaymentStatus
     {
@@ -84,8 +117,32 @@ final class StripeStatusMapper
             'checkout.session.completed' => PaymentStatus::Processing,
             'checkout.session.expired' => PaymentStatus::Expired,
             'charge.refunded', 'charge.refund.updated' => PaymentStatus::Refunded,
+            'refund.created', 'refund.updated', 'refund.failed' => PaymentStatus::Processing,
             'charge.dispute.created', 'charge.dispute.updated', 'charge.dispute.closed' => PaymentStatus::Disputed,
             'payout.paid', 'payout.failed', 'payout.updated' => PaymentStatus::Processing,
+            // WAVE 2 (customers/save_card): setup_intent.* are MAINLINE — they run
+            // through the transitioner exactly like payment_intent.* (the save_card
+            // row is keyed on the seti_, so findByReference(seti_) matches).
+            //
+            // Fable finding 2: setup_intent.created is DELIBERATELY OMITTED (falls to
+            // null => ingress 200-Ignored), mirroring payment_intent.created. Mapping
+            // it to Processing would advance the save_card row Created -> Processing
+            // BEFORE confirmation, making the later setup_intent.requires_action an
+            // ILLEGAL processing -> requires_action transition (a 3DS row would report
+            // Processing instead of RequiresAction). Only the genuine async-confirm
+            // setup_intent.processing carries Processing.
+            'setup_intent.succeeded' => PaymentStatus::Succeeded,
+            'setup_intent.setup_failed' => PaymentStatus::Failed,
+            'setup_intent.requires_action' => PaymentStatus::RequiresAction,
+            'setup_intent.canceled' => PaymentStatus::Canceled,
+            'setup_intent.processing' => PaymentStatus::Processing,
+            // WAVE 2 (customers/vault): customer.* and payment_method.* are a SIDE
+            // BRANCH (payout-class precedent) — WebhookController routes them to
+            // CustomerSync/VaultSync and they NEVER reach the transitioner, so the
+            // nominal Processing here is an inert placeholder purely to satisfy
+            // NormalizedEvent's non-nullable $status (like payout.*).
+            'customer.created', 'customer.updated', 'customer.deleted' => PaymentStatus::Processing,
+            'payment_method.attached', 'payment_method.detached', 'payment_method.automatically_updated' => PaymentStatus::Processing,
             default => null,
         };
     }

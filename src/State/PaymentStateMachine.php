@@ -26,6 +26,19 @@ final class PaymentStateMachine
      * from => list of allowed to-states. Same-state is always permitted
      * (idempotent replay) and is therefore omitted from the lists.
      *
+     * v2.0.0 Wave 1 — RATIFIED MAJOR: the three REFUND-REVERSAL edges make
+     * `refunded` recoverable and let a `partially_refunded` row climb back to
+     * `succeeded` when a previously-counted refund FAILS or is CANCELED:
+     *   - partially_refunded -> succeeded  (the last remaining refund reversed)
+     *   - refunded           -> partially_refunded  (one of several refunds reversed)
+     *   - refunded           -> succeeded  (the sole/full refund reversed)
+     * These edges are traversed ONLY by PaymentTransitioner::applyRefundReversal
+     * (driven by RefundSync's double-gated recompute); no driver-mapped status
+     * ever reaches them, because driver refund statuses only ever move the
+     * amount_refunded ledger UP. This flips `refunded` from terminal in the
+     * transition oracle (PaymentStateMachine::isTerminal) — see the amended
+     * StateMachineTest and the CHANGELOG BREAKING note.
+     *
      * @var array<string, list<string>>
      */
     private const ALLOWED = [
@@ -35,9 +48,10 @@ final class PaymentStateMachine
         'authorized' => ['requires_capture', 'succeeded', 'canceled', 'failed'],
         'requires_capture' => ['succeeded', 'canceled', 'failed'],
         'succeeded' => ['partially_refunded', 'refunded', 'disputed'],
-        'partially_refunded' => ['partially_refunded', 'refunded', 'disputed'],
+        'partially_refunded' => ['partially_refunded', 'refunded', 'disputed', 'succeeded'],
+        'refunded' => ['partially_refunded', 'succeeded'],
         'disputed' => ['succeeded', 'refunded', 'failed'],
-        // terminal (no outgoing): refunded, failed, canceled, expired
+        // terminal (no outgoing): failed, canceled, expired
     ];
 
     /**

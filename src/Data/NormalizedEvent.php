@@ -21,6 +21,18 @@ use Gulf\Payments\Enums\PaymentStatus;
  * pass it through verbatim; one without should synthesize a deterministic id
  * (see Support\EventDedup). This signature is frozen — the constraint is a
  * documentation-only guarantee, not a new parameter.
+ *
+ * FROZEN-SIGNATURE ADDENDUM (ratified, v2.0.0 Wave 3): this constructor may grow
+ * ONLY by appending TRAILING, DEFAULT-VALUED parameters, so every existing
+ * construction keeps compiling unchanged (it simply omits the new tail). This is
+ * the sole sanctioned way the frozen signature evolves — never reorder, retype,
+ * or remove a parameter, and never insert one before an existing one. The Wave-3
+ * trailing addition is $connectedAccountId (default null): non-null ONLY for an
+ * event parsed off the SEPARATE connect webhook stream
+ * (Contracts\SupportsConnectedAccounts::parseConnectWebhook, sourced from the
+ * event's top-level 'account'); null for every platform/main-stream event. It is
+ * read directly via the promoted public property ($event->connectedAccountId) and
+ * feeds the acct-prefixed dedupe key in the connect ingress.
  */
 final readonly class NormalizedEvent
 {
@@ -37,5 +49,6 @@ final readonly class NormalizedEvent
         public ?Money $amountCaptured = null,
         public ?Money $amountRefunded = null,
         public array $raw = [],
+        public ?string $connectedAccountId = null,
     ) {}
 }

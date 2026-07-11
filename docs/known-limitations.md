@@ -21,14 +21,22 @@ re‑process events that arrived before you enabled it** via gateway redelivery.
   command in 1.0 (planned for v2). If you intend to use those modules, enable them
   **before** going live so no dispute/payout event predates them.
 
-### 2. Vaulted payment‑method card details are identity‑only in 1.0
-When the `vault` module is on, `payment_methods` rows are upserted with their
-identity (`gateway`, `gateway_reference`/`pm_…`, `payment_customer_id`), but the
-descriptive columns (`brand`, `last4`, `exp_month`, `exp_year`, `fingerprint`,
-`raw`) are **left null** — the save path only carries the payment‑method reference.
-Driver‑backed enrichment (a `retrievePaymentMethod` primitive or a sync command) is
-a v2 addition. The vault is fully functional for **off‑session reuse** (customer ↔
-saved PM) today; only the display metadata is absent.
+### 2. Vaulted payment‑method card details — CLOSED in v2.0.0 (Wave 2)
+**Historical (1.0):** when the `vault` module was on, `payment_methods` rows were
+upserted with their identity (`gateway`, `gateway_reference`/`pm_…`,
+`payment_customer_id`) only; the descriptive columns (`brand`, `last4`,
+`exp_month`, `exp_year`, `fingerprint`, `type`) were left null.
+
+**v2.0.0 (Wave 2) closes this.** `Services\VaultSync` (the sole writer of
+`payment_methods`) now populates those columns from a `Data\PaymentMethodResult`
+across every write path — the `Payments::customers()->attach()` / `paymentMethods()`
+ops (via the driver's `retrievePaymentMethod` / `listPaymentMethods` card
+enrichment), the `payment_method.attached`/`automatically_updated` webhook side
+branch, and the enriched `recordSavedPaymentMethod` save path when the gateway
+response carries an expanded card hash. All new‑column writes stay
+`Schema::hasColumn`‑guarded, so a partially‑migrated table degrades gracefully; the
+save path still upserts identity‑only when no card detail is available. See
+[`customers.md`](customers.md) and [`save-card.md`](save-card.md).
 
 ### 3. A `Processing` off‑session renewal does not auto‑advance the schedule
 If an off‑session charge — a `deposit_balance` balance settlement or a `recurring`
@@ -39,6 +47,44 @@ fabricate a captured amount. A later `Succeeded` observation (via
 schedule. For card‑only Stripe off‑session charges this is rare (they resolve
 synchronously); it matters for delayed‑notification payment methods. Keep
 `ReconcilePendingPayments` scheduled if you use these flows.
+
+### 4. The legacy `refund()` primitive can't issue two identical partial refunds
+This caveat now applies **only to the legacy `Payments::refund($uuid, $amount,
+$reason)` primitive** (and the driver-level `->gateway()->refund()` it calls). That
+path sends a **deterministic** idempotency key derived from the reference +
+amount + reason, so two *distinct* partial refunds of the **same** amount and
+reason collide on the gateway's idempotency store — the second silently dedupes
+to the first and no second refund is issued.
+
+The v2 sub-manager **`Payments::refunds()`** does **not** have this limitation:
+it mints a **row-first `uuid7`** per intended refund (a retry reuses the row's
+key; a genuinely new refund gets a fresh one), so two identical partial refunds
+both land. Prefer `Payments::refunds()->of($uuid)->amount(...)->execute()` when
+you may issue same-amount partials — see [`refunds.md`](refunds.md). The primitive
+keeps the deterministic key deliberately (it is the safe default for bypassing
+callers who retry without a persisted row).
+
+#### Reserved idempotency-key patterns (Connect + multi-tenant)
+
+The effective idempotency key that is persisted and sent to the gateway is
+composed from your key plus **reserved, length-prefixed segments** the package
+appends for isolation, so **an integrator-minted key must not itself use these
+shapes** or it could alias a package-reserved key:
+
+- **Tenant boundary** — under a resolved tenant the key is **prefixed**
+  `"<len>:<tenantId>:<yourKey>"`. The length prefix makes the join unambiguous
+  (tenant `a:b` + key `c` never collides with tenant `a` + key `b:c`), so
+  **distinct tenants are always separated**.
+- **Connected-account dimension** — a **direct** charge (and its follow-ups)
+  **suffixes** `"|a<len>:<acct>"` after the tenant segment, so two sellers'
+  same-tenant, same-underlying-key charges never share a global key — **distinct
+  accounts are always separated**. Follow-up ops additionally scope the
+  deterministic `cap:` / `void:` / `refund:` keys with the same acct dimension.
+
+Do **not** end an integrator-supplied idempotency key with a `"|a<len>:<acct>"`-shaped
+suffix (or embed a `"<len>:"` tenant-shaped prefix that would collide with the
+tenant segment). These patterns are reserved; distinct tenants/accounts always
+resolve to distinct keys regardless.
 
 ## Deferred to v2 (not shipped in 1.0)
 

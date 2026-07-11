@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Gulf\Payments\Diagnostics;
 
+use Gulf\Payments\Diagnostics\Rules\ConnectWebhookSecretRule;
 use Gulf\Payments\Diagnostics\Rules\CoreMigrationsRanRule;
 use Gulf\Payments\Diagnostics\Rules\CurrencyIsoValidRule;
 use Gulf\Payments\Diagnostics\Rules\CustomizedWebhookMiddlewareRule;
@@ -107,6 +108,7 @@ final class DoctorRuleRegistry
         $registry->register(new UnknownFlowParamKeysRule);
         $registry->register(new CustomizedWebhookMiddlewareRule);
         $registry->register(new StatusEndpointAuthRule);
+        $registry->register(new ConnectWebhookSecretRule);
 
         $registry->registerProd(new WebhookProcessedLagRule);
         $registry->registerProd(new OldestNonTerminalPaymentRule);

@@ -19,7 +19,9 @@ it('allows every edge in the locked SPEC transition table', function (): void {
         'authorized' => ['requires_capture', 'succeeded', 'canceled', 'failed'],
         'requires_capture' => ['succeeded', 'canceled', 'failed'],
         'succeeded' => ['partially_refunded', 'refunded', 'disputed'],
-        'partially_refunded' => ['partially_refunded', 'refunded', 'disputed'],
+        // v2.0.0 Wave 1 — RATIFIED MAJOR reversal edges (refund fail/cancel):
+        'partially_refunded' => ['partially_refunded', 'refunded', 'disputed', 'succeeded'],
+        'refunded' => ['partially_refunded', 'succeeded'],
         'disputed' => ['succeeded', 'refunded', 'failed'],
     ];
 
@@ -43,21 +45,30 @@ it('rejects illegal transitions', function (): void {
     expect($this->machine->canTransition(PaymentStatus::Created, PaymentStatus::Refunded))->toBeFalse()
         ->and($this->machine->canTransition(PaymentStatus::Succeeded, PaymentStatus::Created))->toBeFalse()
         ->and($this->machine->canTransition(PaymentStatus::Authorized, PaymentStatus::Refunded))->toBeFalse()
-        ->and($this->machine->canTransition(PaymentStatus::Refunded, PaymentStatus::Succeeded))->toBeFalse()
+        // v2.0.0 Wave 1: refunded IS now recoverable to succeeded/partially_refunded
+        // (the ratified reversal edges), but never back to created.
+        ->and($this->machine->canTransition(PaymentStatus::Refunded, PaymentStatus::Created))->toBeFalse()
         ->and($this->machine->canTransition(PaymentStatus::Failed, PaymentStatus::Succeeded))->toBeFalse();
 });
 
-it('treats refunded, failed, canceled and expired as terminal', function (): void {
-    expect($this->machine->isTerminal(PaymentStatus::Refunded))->toBeTrue()
-        ->and($this->machine->isTerminal(PaymentStatus::Failed))->toBeTrue()
+it('permits the ratified refund-reversal edges (v2.0.0 MAJOR)', function (): void {
+    expect($this->machine->canTransition(PaymentStatus::PartiallyRefunded, PaymentStatus::Succeeded))->toBeTrue()
+        ->and($this->machine->canTransition(PaymentStatus::Refunded, PaymentStatus::PartiallyRefunded))->toBeTrue()
+        ->and($this->machine->canTransition(PaymentStatus::Refunded, PaymentStatus::Succeeded))->toBeTrue();
+});
+
+it('treats failed, canceled and expired as terminal (refunded is now recoverable)', function (): void {
+    expect($this->machine->isTerminal(PaymentStatus::Failed))->toBeTrue()
         ->and($this->machine->isTerminal(PaymentStatus::Canceled))->toBeTrue()
         ->and($this->machine->isTerminal(PaymentStatus::Expired))->toBeTrue();
 });
 
-it('treats succeeded, disputed and partially_refunded as NON-terminal', function (): void {
+it('treats succeeded, disputed, partially_refunded and refunded as NON-terminal', function (): void {
     expect($this->machine->isTerminal(PaymentStatus::Succeeded))->toBeFalse()
         ->and($this->machine->isTerminal(PaymentStatus::Disputed))->toBeFalse()
-        ->and($this->machine->isTerminal(PaymentStatus::PartiallyRefunded))->toBeFalse();
+        ->and($this->machine->isTerminal(PaymentStatus::PartiallyRefunded))->toBeFalse()
+        // v2.0.0 Wave 1: the reversal edges give refunded outgoing transitions.
+        ->and($this->machine->isTerminal(PaymentStatus::Refunded))->toBeFalse();
 });
 
 it('drops events older than the last applied event (monotonic guard)', function (): void {

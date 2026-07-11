@@ -6,15 +6,21 @@ namespace Gulf\Payments;
 
 use Carbon\CarbonImmutable;
 use Closure;
+use Gulf\Payments\Concerns\HasGatewayCustomer;
 use Gulf\Payments\Contracts\GatewayDriver;
 use Gulf\Payments\Contracts\PaymentFlow;
 use Gulf\Payments\Contracts\PaymentRecord;
 use Gulf\Payments\Contracts\PaymentRepository;
+use Gulf\Payments\Contracts\SupportsConnectedAccountScoping;
+use Gulf\Payments\Data\ConnectContext;
 use Gulf\Payments\Data\Customer;
 use Gulf\Payments\Data\FlowContext;
 use Gulf\Payments\Data\FlowResult;
 use Gulf\Payments\Data\GatewayResponse;
 use Gulf\Payments\Data\Money;
+use Gulf\Payments\Data\PaymentMethodResult;
+use Gulf\Payments\Enums\Capability;
+use Gulf\Payments\Enums\ChargeModel;
 use Gulf\Payments\Enums\FlowResultType;
 use Gulf\Payments\Enums\PaymentStatus;
 use Gulf\Payments\Events\PaymentBalanceCharged;
@@ -27,12 +33,15 @@ use Gulf\Payments\Events\PaymentFailed;
 use Gulf\Payments\Events\PaymentSucceeded;
 use Gulf\Payments\Exceptions\GatewayConfigurationException;
 use Gulf\Payments\Exceptions\PaymentDeclinedException;
+use Gulf\Payments\Exceptions\UnsupportedCapability;
+use Gulf\Payments\Flows\SaveCardFlow;
 use Gulf\Payments\Models\Payment;
-use Gulf\Payments\Models\PaymentCustomer;
 use Gulf\Payments\Models\PaymentLineItem;
-use Gulf\Payments\Models\PaymentMethod;
 use Gulf\Payments\Models\PaymentSubscription;
+use Gulf\Payments\Services\ConnectedAccountSync;
+use Gulf\Payments\Services\CustomerSync;
 use Gulf\Payments\Services\RefundSync;
+use Gulf\Payments\Services\VaultSync;
 use Gulf\Payments\State\PaymentTransitioner;
 use Gulf\Payments\Support\SchemaFeatures;
 use Gulf\Payments\Support\SettlementPolicy;
@@ -192,6 +201,71 @@ class PaymentManager
     }
 
     /**
+     * WAVE v2.0.0: the refund sub-manager (cross-edge coherent with the planned
+     * Payments::customers()/Payments::connect()). Returns a fresh RefundManager
+     * wired with the collaborators this manager already holds; the legacy
+     * Payments::refund() primitive stays byte-identical for simple one-shots.
+     *
+     *   Payments::refunds()->of($uuid)->amount($m)->execute();
+     *   Payments::refunds()->list($uuid);          // Collection<Data\RefundDetail>
+     *   Payments::refunds()->retrieve($re);
+     *   Payments::refunds()->cancel($re);          // requires_action only
+     */
+    public function refunds(): RefundManager
+    {
+        return new RefundManager(
+            $this,
+            $this->repository,
+            $this->gateways,
+            $this->transitioner,
+            $this->events,
+            $this->schemaFeatures(),
+        );
+    }
+
+    /**
+     * WAVE v2.0.0 (Wave 2): the customer sub-manager behind Payments::customers()
+     * (cross-edge coherent with Payments::refunds()/connect()). Thin orchestration
+     * over the OPTIONAL Contracts\ManagesCustomers side-interface plus the
+     * Services\CustomerSync / Services\VaultSync sole-writers.
+     *
+     *   Payments::customers()->create($profile, $user);
+     *   Payments::customers()->createOrGet($user);
+     *   Payments::customers()->attach($cus, $pm);
+     *   Payments::customers()->saveCard($user, ['return_url' => ...]);
+     */
+    public function customers(): CustomerManager
+    {
+        return new CustomerManager(
+            $this,
+            $this->gateways,
+            $this->container->make(CustomerSync::class),
+            $this->container->make(VaultSync::class),
+            $this->schemaFeatures(),
+        );
+    }
+
+    /**
+     * WAVE v2.0.0 (Wave 3): the connected-account sub-manager behind
+     * Payments::connect() (cross-edge coherent with Payments::refunds()/customers()).
+     * Thin orchestration over the OPTIONAL Contracts\SupportsConnectedAccounts
+     * side-interface plus the Services\ConnectedAccountSync sole-writer.
+     *
+     *   Payments::connect()->createAccount($request);
+     *   Payments::connect()->onboardingLink($ref, $refresh, $return);
+     *   Payments::connect()->listAccounts($query);   // Collection (local-first)
+     *   Payments::connect()->syncAccount($ref);
+     */
+    public function connect(): ConnectManager
+    {
+        return new ConnectManager(
+            $this->gateways,
+            $this->container->make(ConnectedAccountSync::class),
+            $this->schemaFeatures(),
+        );
+    }
+
+    /**
      * Internal: assemble the FlowContext from a builder, persist the 'created'
      * row, run the strategy's initiate(), and transition. Registers the
      * builder's on* sugar as scoped listeners BEFORE initiate() so a synchronous
@@ -217,12 +291,52 @@ class PaymentManager
 
         $amount = $this->resolveAmount($builder);
         $tenantId = $this->gateways->currentTenantId();
+
+        // WAVE 4 (Connect charge models): the per-charge ConnectContext threaded
+        // via FlowContext.$connect. A DIRECT charge's pi_ lives ON the connected
+        // account, so its acct dimensions the idempotency key (two sellers' same
+        // underlying key never share a global key) AND is persisted on the row for
+        // follow-up header replay. DESTINATION/SEPARATE leave the row acct-null (the
+        // pi_ is on the platform). No connect → null → byte-identical.
+        $connect = $builder->connectContext();
+
+        // WAVE 4.1 (Ruling B): the runtime capability guard at CHARGE EXECUTION
+        // (NOT the builder verbs). A connect-tagged charge must fail loudly on a
+        // driver that disclaims the matching capability — this ONE chokepoint
+        // closes all four bypasses (a runtime verb with no config `connect` block;
+        // a scalar connect marker; console/queue boot where ConfigValidator never
+        // ran; a driver unresolvable at boot). ChargeModel::SeparateTransfer needs
+        // NO new capability in Wave 4 (tag-only — Wave 5's Transfers capability
+        // gates the transfer op itself), so it is intentionally not guarded here.
+        if ($connect !== null) {
+            $requiredCapability = match ($connect->model) {
+                ChargeModel::Direct => Capability::DirectCharge,
+                ChargeModel::Destination => Capability::DestinationCharge,
+                ChargeModel::SeparateTransfer => null,
+            };
+
+            if ($requiredCapability !== null && ! $driver->supports($requiredCapability)) {
+                throw UnsupportedCapability::for($gatewayName, $requiredCapability);
+            }
+        }
+
+        $directAccountId = $connect !== null && $connect->model === ChargeModel::Direct
+            ? $connect->accountId
+            : null;
+
         $effectiveKey = $this->gateways->effectiveIdempotencyKey(
             $builder->idempotencyKeyInput(),
             $tenantId,
+            $directAccountId,
         );
 
-        $context = $this->buildContext($builder, $flowConfig, $amount, $effectiveKey, $tenantId);
+        // Fable finding 5 (ratified v2.1 deliverable): opt-in auto-resolution of the
+        // ->for() owner's existing cus_ into the charge. Off by default => the
+        // effective reference is exactly the builder's explicit ->customer() (null
+        // when none), so the default path is byte-identical.
+        $customerReference = $this->resolveEffectiveCustomer($builder);
+
+        $context = $this->buildContext($builder, $flowConfig, $amount, $effectiveKey, $tenantId, $customerReference, $connect);
 
         // Persist the 'created' ledger row BEFORE the gateway call (SPEC §5.4)
         // so a webhook that races ahead can match it.
@@ -234,6 +348,8 @@ class PaymentManager
             $amount,
             $effectiveKey,
             $tenantId,
+            $customerReference,
+            $directAccountId,
         ));
 
         // WAVE 2 item B: immutable charge-time line-item snapshot, guarded by
@@ -241,6 +357,15 @@ class PaymentManager
         // before — the FK needs the payment's real id); a no-op when the
         // builder stashed nothing or the 'line_items' module is off.
         $this->recordLineItems($record, $builder->lineItems());
+
+        // WAVE 2 (Fable change 3): a save_card row is meant to attach to a
+        // customer/owner, never to a billable subject (an Order). SaveCardFlow logs
+        // a soft warning (no hard block) when the just-persisted save_card row DOES
+        // carry a subject that already has monetary siblings. Called here (not in
+        // initiate) because the subject is known only at this seam.
+        if ($strategy instanceof SaveCardFlow) {
+            $strategy->warnIfBillableSubject($record);
+        }
 
         // Wire the on* sugar as process-local, payment-scoped one-off listeners
         // BEFORE initiate() so a synchronous terminal outcome still fires them.
@@ -1035,6 +1160,15 @@ class PaymentManager
         $record = $this->loadRecord($uuid);
         $driver = $this->gateways->gateway($record->gateway());
 
+        // WAVE 4.1 (Ruling A): arm the one-shot connected-account scope the
+        // capture/void/refund op consumes, so a DIRECT-charge follow-up replays
+        // the Stripe-Account header from the persisted connected_account_id. Set
+        // UNCONDITIONALLY (including null) so a cached/singleton driver can never
+        // leak a previous charge's scope onto an unrelated op.
+        if ($driver instanceof SupportsConnectedAccountScoping) {
+            $driver->forConnectedAccount($record->connectedAccountId());
+        }
+
         $result = $operation($record, $driver);
 
         $this->transitioner->applyResult($record, $result, isInitiation: false, cause: $cause);
@@ -1078,112 +1212,105 @@ class PaymentManager
     }
 
     /**
-     * Record the off-session saved payment method on the deposit row from the
-     * flow's raw GatewayResponse ('payment_method'). No-op when absent (a plain
-     * pay-now / hold has no saved PM).
+     * Record the off-session saved payment method on the deposit/save_card row from
+     * the flow's raw GatewayResponse ('payment_method'). No-op when absent (a plain
+     * pay-now / hold has no saved PM). Accepts a bare id string OR an expanded
+     * ['id' => ..., 'card' => ...] object so an expanded card hash (when the flow
+     * response carries one) can enrich the vault columns; a plain string stays
+     * behavior-identical to Wave 1.
      */
     private function recordSavedPaymentMethod(PaymentRecord $record, FlowResult $result): void
     {
         $paymentMethod = $result->raw->get('payment_method');
+        $reference = $this->extractPaymentMethodId($paymentMethod);
 
-        if (is_string($paymentMethod) && $paymentMethod !== '') {
-            $record->setSavedPaymentMethod($paymentMethod);
-            $this->repository->save($record);
-
-            // WAVE 2 item C: opportunistic customer/PM vault upsert.
-            $this->recordVault($record, $paymentMethod);
+        if ($reference === null) {
+            return;
         }
+
+        $record->setSavedPaymentMethod($reference);
+        $this->repository->save($record);
+
+        // WAVE 2 item C: opportunistic customer/PM vault upsert — now delegated to
+        // the sole-writer services, passing any expanded card hash so VaultSync
+        // fills the previously-null card columns (closes vault-null caveat #2).
+        $this->recordVault($record, $reference, $this->cardDetailFrom($reference, $paymentMethod));
     }
 
     /**
-     * WAVE 2 item C: upsert PaymentCustomer + PaymentMethod from the refs
-     * already recorded on the row (customer_reference + the just-saved PM
-     * ref) — idempotent on (gateway, gateway_reference, tenant_id). A no-op
-     * (per-module) when 'customers'/'vault' are off.
+     * WAVE 2 item C (refactored): upsert PaymentCustomer + PaymentMethod from the
+     * refs already recorded on the row (customer_reference + the just-saved PM ref)
+     * — BEHAVIOR-PRESERVING drop-in over the old private upsertCustomer/
+     * upsertPaymentMethod: identical rows, identical (gateway, gateway_reference,
+     * tenant_id) uniqueness + adopt-on-violation, now routed THROUGH the
+     * sole-writers (CustomerSync::ensureReference / VaultSync::syncSaved) so those
+     * services remain the sole writers of their tables. A no-op (per-module) when
+     * 'customers'/'vault' are off.
      */
-    private function recordVault(PaymentRecord $record, string $paymentMethodReference): void
+    private function recordVault(PaymentRecord $record, string $paymentMethodReference, ?PaymentMethodResult $detail = null): void
     {
         $customerId = null;
         $customerReference = $record->customerReference();
 
         if (is_string($customerReference) && $customerReference !== '' && $this->schemaEnabled('customers')) {
-            $customerId = $this->upsertCustomer($record, $customerReference);
+            $customerId = $this->container->make(CustomerSync::class)
+                ->ensureReference($record->gateway(), $customerReference, $record->tenantId())
+                ?->getKey();
         }
 
         if ($this->schemaEnabled('vault')) {
-            $this->upsertPaymentMethod($record, $paymentMethodReference, $customerId);
+            $this->container->make(VaultSync::class)->syncSaved($record, $paymentMethodReference, $customerId, $detail);
         }
     }
 
-    private function upsertCustomer(PaymentRecord $record, string $reference): int|string|null
+    /**
+     * Normalize an expandable payment_method field (bare id string or expanded
+     * ['id' => ...] object) to its id string, or null when absent/unusable.
+     */
+    private function extractPaymentMethodId(mixed $value): ?string
     {
-        /** @var class-string<PaymentCustomer> $class */
-        $class = PaymentCustomer::class;
-
-        $fill = function (PaymentCustomer $row) use ($record, $reference): void {
-            $row->uuid = $row->uuid ?? (string) Str::orderedUuid();
-            $row->gateway = $record->gateway();
-            $row->gateway_reference = $reference;
-            $row->tenant_id = $record->tenantId();
-        };
-
-        $find = fn (): ?PaymentCustomer => $class::query()
-            ->where('gateway', $record->gateway())
-            ->where('gateway_reference', $reference)
-            ->where('tenant_id', $record->tenantId())
-            ->first();
-
-        $row = $find() ?? new $class;
-        $fill($row);
-
-        try {
-            $row->save();
-        } catch (UniqueConstraintViolationException) {
-            // A concurrent upsert of the same (gateway, gateway_reference,
-            // tenant_id) customer won the insert race — re-fetch + update rather
-            // than surface the unique violation.
-            $row = $find() ?? new $class;
-            $fill($row);
-            $row->save();
+        if (is_string($value) && $value !== '') {
+            return $value;
         }
 
-        return $row->getKey();
+        if (is_array($value) && isset($value['id']) && is_string($value['id']) && $value['id'] !== '') {
+            return $value['id'];
+        }
+
+        return null;
     }
 
-    private function upsertPaymentMethod(PaymentRecord $record, string $reference, int|string|null $customerId): void
+    /**
+     * Build a PaymentMethodResult card detail from an EXPANDED payment_method object
+     * ($raw['card'] present) so VaultSync fills brand/last4/exp_month/exp_year/
+     * fingerprint. Returns null when the payment_method was a bare id string (the
+     * common case) — VaultSync then upserts identity-only, exactly as before.
+     */
+    private function cardDetailFrom(string $reference, mixed $raw): ?PaymentMethodResult
     {
-        /** @var class-string<PaymentMethod> $class */
-        $class = PaymentMethod::class;
-
-        $fill = function (PaymentMethod $row) use ($record, $reference, $customerId): void {
-            $row->uuid = $row->uuid ?? (string) Str::orderedUuid();
-            $row->gateway = $record->gateway();
-            $row->gateway_reference = $reference;
-            $row->tenant_id = $record->tenantId();
-
-            if ($customerId !== null) {
-                $row->payment_customer_id = (int) $customerId;
-            }
-        };
-
-        $find = fn (): ?PaymentMethod => $class::query()
-            ->where('gateway', $record->gateway())
-            ->where('gateway_reference', $reference)
-            ->where('tenant_id', $record->tenantId())
-            ->first();
-
-        $row = $find() ?? new $class;
-        $fill($row);
-
-        try {
-            $row->save();
-        } catch (UniqueConstraintViolationException) {
-            // A concurrent upsert of the same (gateway, gateway_reference,
-            // tenant_id) payment method won the insert race — re-fetch + update.
-            $row = $find() ?? new $class;
-            $fill($row);
-            $row->save();
+        if (! is_array($raw)) {
+            return null;
         }
+
+        $card = $raw['card'] ?? null;
+
+        if (! is_array($card)) {
+            return null;
+        }
+
+        $customer = $raw['customer'] ?? null;
+
+        return new PaymentMethodResult(
+            reference: $reference,
+            type: is_string($raw['type'] ?? null) ? $raw['type'] : 'card',
+            brand: is_string($card['brand'] ?? null) ? $card['brand'] : null,
+            last4: is_string($card['last4'] ?? null) ? $card['last4'] : null,
+            expMonth: is_numeric($card['exp_month'] ?? null) ? (int) $card['exp_month'] : null,
+            expYear: is_numeric($card['exp_year'] ?? null) ? (int) $card['exp_year'] : null,
+            fingerprint: is_string($card['fingerprint'] ?? null) ? $card['fingerprint'] : null,
+            customerReference: is_string($customer) ? $customer : null,
+            raw: $raw,
+        );
     }
 
     /**
@@ -1306,6 +1433,46 @@ class PaymentManager
     }
 
     /**
+     * The effective customer reference for a builder: the explicit ->customer()
+     * when set, else — only under the opt-in config('payments.customers.auto_resolve')
+     * — the ->for() owner's existing gateway customer ("cus_...").
+     *
+     * Fable finding 5 (ratified v2.1 "complete customers" deliverable). The
+     * default-false path returns the builder's own reference verbatim (null when
+     * unset), so the ledger row + FlowContext are byte-identical to v2.0. The
+     * resolve only fires when auto_resolve is true AND the ->for() subject uses
+     * Concerns\HasGatewayCustomer AND that owner already has a cus_ (the trait's
+     * lookup itself degrades to null when the customers module is off).
+     */
+    private function resolveEffectiveCustomer(PendingPaymentBuilder $builder): ?string
+    {
+        $explicit = $builder->customerReference();
+
+        if ($explicit !== null) {
+            return $explicit;
+        }
+
+        if (filter_var(config('payments.customers.auto_resolve'), FILTER_VALIDATE_BOOLEAN) !== true) {
+            return null;
+        }
+
+        $subject = $builder->subject();
+
+        if ($subject === null
+            || ! in_array(HasGatewayCustomer::class, class_uses_recursive($subject), true)
+            || ! method_exists($subject, 'gatewayCustomerId')) {
+            return null;
+        }
+
+        $gateway = $builder->gatewayOverride() ?? ($builder->flowConfig()['gateway'] ?? null);
+
+        /** @var string|null $reference */
+        $reference = $subject->gatewayCustomerId(is_string($gateway) ? $gateway : null);
+
+        return $reference;
+    }
+
+    /**
      * @param  array<string, mixed>  $flowConfig
      */
     private function buildContext(
@@ -1314,6 +1481,8 @@ class PaymentManager
         Money $amount,
         ?string $effectiveKey,
         ?string $tenantId,
+        ?string $customerReference = null,
+        ?ConnectContext $connect = null,
     ): FlowContext {
         /** @var array<string, mixed> $params */
         $params = $flowConfig['params'] ?? [];
@@ -1322,7 +1491,7 @@ class PaymentManager
             amount: $amount,
             idempotencyKey: $effectiveKey ?? '',
             params: $params,
-            customer: $builder->customerObject(),
+            customer: $customerReference !== null ? new Customer($customerReference) : null,
             paymentMethod: $builder->paymentMethodReference(),
             returnUrl: $builder->returnUrlValue(),
             cancelUrl: $builder->cancelUrlValue(),
@@ -1333,6 +1502,7 @@ class PaymentManager
             balance: $builder->balanceAmount(),
             balanceDueAt: $builder->balanceDueAt(),
             offSession: is_bool($params['off_session'] ?? null) ? $params['off_session'] : null,
+            connect: $connect,
         );
     }
 
@@ -1350,6 +1520,8 @@ class PaymentManager
         Money $amount,
         ?string $effectiveKey,
         ?string $tenantId,
+        ?string $customerReference = null,
+        ?string $connectedAccountId = null,
     ): array {
         $attributes = [
             'idempotency_key' => $effectiveKey,
@@ -1368,13 +1540,24 @@ class PaymentManager
             'balance_due_at' => $builder->balanceDueAt(),
             // The off-session customer the saved PM will belong to (deposit_balance);
             // recorded up front so settleBalance() can confirm the balance against it.
-            'customer_reference' => $builder->customerObject()?->reference,
+            // Falls back to the builder's explicit ->customer(); with the opt-in
+            // customers.auto_resolve on it is the ->for() owner's resolved cus_.
+            'customer_reference' => $customerReference,
             // NOTE: saved_payment_method is the OFF-SESSION PM ref for a
             // deposit_balance balance charge; it is populated by the deposit flow
             // (M2) via setSavedPaymentMethod() after the deposit confirms — NOT the
             // inbound payment method of the current charge (that rides on
             // FlowContext->paymentMethod).
         ];
+
+        // WAVE 4 (Connect charge models): persist the DIRECT-charge acct so
+        // capture/void/refund/retrieve/reconcile can replay the Stripe-Account
+        // header (the pi_ lives ON the connected account). hasColumn-GUARDED —
+        // inert until the connected_accounts module publishes the column, and
+        // never set for DESTINATION/SEPARATE (the pi_ is on the platform there).
+        if ($connectedAccountId !== null && $connectedAccountId !== '' && $this->connectedAccountColumnExists()) {
+            $attributes['connected_account_id'] = $connectedAccountId;
+        }
 
         $subject = $builder->subject();
 
@@ -1384,6 +1567,22 @@ class PaymentManager
         }
 
         return $attributes;
+    }
+
+    /**
+     * WAVE 4: does the payments table carry the opt-in connected_account_id column
+     * (published via the connected_accounts module)? Its presence lets a DIRECT
+     * charge persist the acct it was created against; its absence makes the write a
+     * silent no-op (byte-identical to a no-connect row), mirroring the
+     * settle_attempts column guard.
+     */
+    private function connectedAccountColumnExists(): bool
+    {
+        $model = $this->balanceQuery()->getModel();
+
+        return $model->getConnection()
+            ->getSchemaBuilder()
+            ->hasColumn($model->getTable(), 'connected_account_id');
     }
 
     /**
