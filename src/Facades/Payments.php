@@ -21,6 +21,9 @@ use Illuminate\Support\Facades\Facade;
  * @method static \Gulf\Payments\PendingPayment capture(string $uuid, ?\Gulf\Payments\Data\Money $amount = null)
  * @method static \Gulf\Payments\PendingPayment void(string $uuid)
  * @method static \Gulf\Payments\PendingPayment refund(string $uuid, ?\Gulf\Payments\Data\Money $amount = null, ?string $reason = null)
+ * @method static \Gulf\Payments\RefundManager refunds()
+ * @method static \Gulf\Payments\CustomerManager customers()
+ * @method static \Gulf\Payments\ConnectManager connect()
  * @method static \Gulf\Payments\PendingPayment settleBalance(string $uuid)
  * @method static object fake()
  *

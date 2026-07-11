@@ -6,6 +6,7 @@ namespace Gulf\Payments\Http\Controllers;
 
 use Gulf\Payments\Contracts\PaymentRecord;
 use Gulf\Payments\Contracts\PaymentRepository;
+use Gulf\Payments\Contracts\SupportsConnectedAccountScoping;
 use Gulf\Payments\Enums\PaymentStatus;
 use Gulf\Payments\GatewayManager;
 use Gulf\Payments\Models\PaymentStatusTransition;
@@ -101,6 +102,15 @@ final class PaymentStatusController
 
         try {
             $driver = $gateways->gateway($record->gateway());
+
+            // WAVE 4.1 (Ruling A): scope the SCA next-action poll to a DIRECT-charge
+            // row's connected account so retrieve() replays the Stripe-Account
+            // header (the pi_ lives ON the connected account). Armed unconditionally
+            // (null on non-direct rows) so a cached driver never leaks scope.
+            if ($driver instanceof SupportsConnectedAccountScoping) {
+                $driver->forConnectedAccount($record->connectedAccountId());
+            }
+
             $action = $driver->retrieve($reference)->action();
         } catch (\Throwable) {
             // Best-effort: a flaky upstream must not break the status page.

@@ -6,7 +6,9 @@ namespace Gulf\Payments\Gateways\Stripe;
 
 use Gulf\Payments\Data\Money;
 use Gulf\Payments\Data\NormalizedEvent;
+use Gulf\Payments\Enums\PaymentStatus;
 use Gulf\Payments\Exceptions\WebhookSignatureException;
+use Stripe\Event as StripeEvent;
 use Stripe\Exception\SignatureVerificationException;
 use Stripe\Webhook;
 
@@ -36,7 +38,66 @@ final class StripeWebhookParser
      */
     public function parse(string $payload, array $headers): ?NormalizedEvent
     {
-        $secret = $this->config->webhookSecret;
+        $event = $this->constructEvent($payload, $headers, $this->config->webhookSecret);
+
+        return $this->normalize($event, null);
+    }
+
+    /**
+     * v2.0.0 Wave 3 (Connect): verify + normalize an event off the SEPARATE
+     * connect webhook stream. Verification uses the connect signing secret (NEVER
+     * the main webhookSecret). The event's top-level 'account' (the acct_) is
+     * carried on the returned NormalizedEvent::$connectedAccountId, which the
+     * connect ingress folds into the acct-prefixed dedupe key.
+     *
+     * account.* events are NOT payment events (StripeStatusMapper::fromEventType
+     * does not map them), so they are normalized directly here — keyed on the
+     * acct_ with an inert placeholder status (the connect ingress routes them to
+     * ConnectedAccountSync, never the transitioner). Every other connect event
+     * type reuses the normal payment normalization (so a Wave-4 direct-charge pi_
+     * event still resolves to its pi_), carrying the same connectedAccountId.
+     *
+     * @param  array<string, mixed>  $headers
+     *
+     * @throws WebhookSignatureException
+     */
+    public function parseConnect(string $payload, array $headers): ?NormalizedEvent
+    {
+        $event = $this->constructEvent($payload, $headers, $this->config->connectWebhookSecret);
+
+        $account = is_string($event->account ?? null) && $event->account !== '' ? $event->account : null;
+
+        if (str_starts_with((string) $event->type, 'account.')) {
+            // FU-1 (Wave 3 followup): only the two account.* subtypes the ingress
+            // actually side-branches (WebhookController::isConnectAccountEvent) are
+            // normalized; every OTHER account.* subtype
+            // (account.external_account.*, account.application.authorized, ...) is a
+            // well-formed-but-irrelevant event → return null → a clean 200-ignore,
+            // mirroring normalize()'s unrecognized-type path. This keeps noise
+            // account.* events out of the main transaction (they never fell to a
+            // payment row, but a 202-unmatched round-trip was avoidable overhead).
+            if ($event->type !== 'account.updated' && $event->type !== 'account.application.deauthorized') {
+                return null;
+            }
+
+            return $this->normalizeAccountEvent($event, $account);
+        }
+
+        return $this->normalize($event, $account);
+    }
+
+    /**
+     * Verify a raw webhook body against $secret (with tolerance) and return the
+     * Stripe Event. A missing secret or a bad signature/payload is a
+     * WebhookSignatureException (the ingress translates it to 400). Shared by
+     * parse() (main secret) and parseConnect() (connect secret).
+     *
+     * @param  array<string, mixed>  $headers
+     *
+     * @throws WebhookSignatureException
+     */
+    private function constructEvent(string $payload, array $headers, ?string $secret): StripeEvent
+    {
         if ($secret === null || $secret === '') {
             throw WebhookSignatureException::for('stripe', 'no_webhook_secret_configured');
         }
@@ -44,7 +105,7 @@ final class StripeWebhookParser
         $signature = $this->signatureHeader($headers);
 
         try {
-            $event = Webhook::constructEvent(
+            return Webhook::constructEvent(
                 $payload,
                 $signature,
                 $secret,
@@ -55,7 +116,16 @@ final class StripeWebhookParser
         } catch (\UnexpectedValueException $e) {
             throw WebhookSignatureException::for('stripe', 'invalid_payload', [], $e);
         }
+    }
 
+    /**
+     * Normalize a verified payment-class Stripe Event into a NormalizedEvent, or
+     * null for a well-formed but irrelevant type / an object that cannot be keyed
+     * to a payment. $connectedAccountId is null for the main stream and the acct_
+     * for the connect stream (identical shape otherwise).
+     */
+    private function normalize(StripeEvent $event, ?string $connectedAccountId): ?NormalizedEvent
+    {
         $type = (string) $event->type;
         $mappedStatus = $this->status->fromEventType($type);
         if ($mappedStatus === null) {
@@ -82,6 +152,39 @@ final class StripeWebhookParser
             amountCaptured: $this->amountCaptured($type, $object),
             amountRefunded: $this->amountRefunded($type, $object),
             raw: $raw,
+            connectedAccountId: $connectedAccountId,
+        );
+    }
+
+    /**
+     * Normalize an account.* connect event. The acct_ reference comes from the
+     * event's top-level 'account' (account.application.deauthorized carries an
+     * Application object at data.object, so object.id is NOT the account),
+     * falling back to data.object.id for account.updated (where the object IS the
+     * account). Status is an inert Processing placeholder — the connect ingress
+     * routes account.* to ConnectedAccountSync and NEVER to the transitioner.
+     */
+    private function normalizeAccountEvent(StripeEvent $event, ?string $account): ?NormalizedEvent
+    {
+        /** @var array<string, mixed> $raw */
+        $raw = $event->toArray();
+        /** @var array<string, mixed> $object */
+        $object = $this->eventObject($raw);
+
+        $reference = $account ?? (is_string($object['id'] ?? null) && $object['id'] !== '' ? $object['id'] : null);
+
+        if ($reference === null || $reference === '') {
+            return null;
+        }
+
+        return new NormalizedEvent(
+            eventId: (string) $event->id,
+            type: (string) $event->type,
+            gatewayReference: $reference,
+            status: PaymentStatus::Processing,
+            occurredAt: $this->occurredAt($event->created),
+            raw: $raw,
+            connectedAccountId: $account,
         );
     }
 
@@ -137,10 +240,38 @@ final class StripeWebhookParser
             return $object['id'];
         }
 
+        // WAVE 2 (save_card): a SetupIntent object has NO payment_intent — key on
+        // its own seti_ id. This is the seti_ REFERENCE ROUND-TRIP (the cs_ lesson):
+        // a save_card row is keyed on the seti_, so a setup_intent.* webhook is
+        // matched by findByReference(seti_) through the UNCHANGED mainline pipeline.
+        if ($type === 'setup_intent' && isset($object['id']) && is_string($object['id'])) {
+            return $object['id'];
+        }
+
+        // WAVE 2 (customers/vault): a Customer / PaymentMethod object has no
+        // payment_intent either — key on its own cus_ / pm_ id. WebhookController's
+        // customer-class SIDE BRANCH routes these to CustomerSync/VaultSync BEFORE
+        // findByReference, so this reference never keys a payments row.
+        if ($type === 'customer' && isset($object['id']) && is_string($object['id'])) {
+            return $object['id'];
+        }
+
+        if ($type === 'payment_method' && isset($object['id']) && is_string($object['id'])) {
+            return $object['id'];
+        }
+
         // Charge / refund / dispute events carry a payment_intent field. A
         // Checkout Session ALSO carries one once completed — the pi_ branch here
         // wins for checkout.session.completed so the canonical reference is the
         // payment intent.
+        //
+        // WAVE 1 (refunds): a bare Refund object (object === 'refund', carried by
+        // refund.created/updated/failed AND charge.refund.updated) lands here too
+        // — it always carries payment_intent, so the NormalizedEvent keys on the
+        // parent pi_ and WebhookController::ingest can findByReference() the
+        // payment before routing to the isRefundLifecycleEvent side branch. The
+        // refund's OWN re_ id (used by RefundSync to identify the refund row)
+        // lives on data.object.id in $event->raw, not in this canonical reference.
         $paymentIntent = $object['payment_intent'] ?? null;
         if (is_string($paymentIntent) && $paymentIntent !== '') {
             return $paymentIntent;

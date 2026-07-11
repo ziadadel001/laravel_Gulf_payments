@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Gulf\Payments;
 
+use Gulf\Payments\Console\Commands\BackfillConnectedAccountsCommand;
 use Gulf\Payments\Console\Commands\BackfillRefundsCommand;
 use Gulf\Payments\Console\Commands\ConfigDiffCommand;
 use Gulf\Payments\Console\Commands\DoctorCommand;
@@ -24,6 +25,7 @@ use Gulf\Payments\Flows\DepositBalanceFlow;
 use Gulf\Payments\Flows\HostedCheckoutFlow;
 use Gulf\Payments\Flows\PaymentIntentFlow;
 use Gulf\Payments\Flows\RecurringFlow;
+use Gulf\Payments\Flows\SaveCardFlow;
 use Gulf\Payments\Gateways\Stripe\StripeInstaller;
 use Gulf\Payments\Gateways\Stripe\StripeServiceProvider;
 use Gulf\Payments\Installer\Console\InstallCommand;
@@ -130,6 +132,7 @@ class PaymentsServiceProvider extends ServiceProvider
                 InstallCommand::class,
                 DoctorCommand::class,
                 BackfillRefundsCommand::class,
+                BackfillConnectedAccountsCommand::class,
                 FlowsCommand::class,
                 StatusCommand::class,
                 WebhookListenCommand::class,
@@ -291,6 +294,7 @@ class PaymentsServiceProvider extends ServiceProvider
         $manager->registerFlow(DepositBalanceFlow::name(), DepositBalanceFlow::class);
         $manager->registerFlow(HostedCheckoutFlow::name(), HostedCheckoutFlow::class);
         $manager->registerFlow(RecurringFlow::name(), RecurringFlow::class);
+        $manager->registerFlow(SaveCardFlow::name(), SaveCardFlow::class);
     }
 
     /**
@@ -377,7 +381,7 @@ class PaymentsServiceProvider extends ServiceProvider
 
         $all = [];
 
-        foreach (['customers', 'vault', 'refunds', 'disputes', 'line_items', 'ledger', 'audit', 'payouts', 'fees', 'subscriptions'] as $module) {
+        foreach (['customers', 'vault', 'refunds', 'disputes', 'line_items', 'ledger', 'audit', 'payouts', 'fees', 'subscriptions', 'connected_accounts'] as $module) {
             $dir = $base.'/'.$module;
             $this->publishes([$dir => $target], 'payments-'.str_replace('_', '-', $module).'-migrations');
             $all[$dir] = $target;

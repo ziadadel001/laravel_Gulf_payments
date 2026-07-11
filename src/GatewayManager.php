@@ -138,8 +138,19 @@ class GatewayManager
      * column DB unique is tenant-safe AND unambiguous even when the tenant id or
      * key contain ':' (a plain "<tenant>:<key>" join would collide, e.g.
      * tenant "a:b"+key "c" vs tenant "a"+key "b:c"). F9.
+     *
+     * v2.0.0 Wave 4 (Connect charge models): a DIRECT charge passes the trailing
+     * $connectedAccountId so two sellers' same-tenant, same-underlying-key ops
+     * never share a global idempotency_key. The acct segment is appended AFTER
+     * the tenant segment as a LENGTH-PREFIXED "|a<len>:<acct>" token (the "|a"
+     * delimiter is distinct from the tenant "<len>:" join, and the length prefix
+     * makes distinct accounts always produce distinct keys). The no-connect call
+     * ($connectedAccountId === null) skips the block entirely and is
+     * BYTE-IDENTICAL to the pre-Wave-4 key. The Stripe-Account header itself
+     * always rides the PLATFORM api_key — the acct id here is a key dimension
+     * only, never a swapped secret.
      */
-    public function effectiveIdempotencyKey(?string $appKey, ?string $tenantId = null): ?string
+    public function effectiveIdempotencyKey(?string $appKey, ?string $tenantId = null, ?string $connectedAccountId = null): ?string
     {
         $enabled = (bool) $this->config->get('payments.idempotency.enabled', true);
 
@@ -150,7 +161,11 @@ class GatewayManager
         $key = $appKey ?? (string) Str::uuid7();
 
         if ($tenantId !== null && $tenantId !== '') {
-            return strlen($tenantId).':'.$tenantId.':'.$key;
+            $key = strlen($tenantId).':'.$tenantId.':'.$key;
+        }
+
+        if ($connectedAccountId !== null && $connectedAccountId !== '') {
+            $key .= '|a'.strlen($connectedAccountId).':'.$connectedAccountId;
         }
 
         return $key;

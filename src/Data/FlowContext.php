@@ -12,6 +12,12 @@ namespace Gulf\Payments\Data;
  * The SPEC §4.4 fields come first; the ADDENDUM adds optional nullable fields
  * at the END for the book_pay_later and deposit_balance flows. Those defaults
  * keep pay_now callers unaffected.
+ *
+ * ADDENDUM (v2.0.0 Wave 4): a trailing-nullable ?ConnectContext $connect carries
+ * the per-charge Connect input. Null → the byte-identical no-connect path; the
+ * connect params are emitted ONLY inside the `$ctx->connect !== null` branch of
+ * the FROZEN primitives. Trailing-additive, so every existing construction
+ * (which omits the tail) still compiles and behaves identically.
  */
 final readonly class FlowContext
 {
@@ -36,5 +42,7 @@ final readonly class FlowContext
         public ?Money $balance = null,
         public ?\DateTimeInterface $balanceDueAt = null,
         public ?bool $offSession = null,
+        // --- v2.0.0 Wave 4 (connect charge models): trailing-nullable additive field ---
+        public ?ConnectContext $connect = null,
     ) {}
 }

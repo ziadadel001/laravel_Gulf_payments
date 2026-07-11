@@ -49,6 +49,7 @@ final class InstallCommand extends Command
         'payouts' => 'Payouts — payment_payouts',
         'fees' => 'Fees — payment_fees',
         'subscriptions' => 'Subscriptions (recurring) — payment_subscriptions (+ settlement retry ceiling)',
+        'connected_accounts' => 'Connected accounts (Stripe Connect) — payment_connected_accounts',
     ];
 
     protected $signature = 'payments:install

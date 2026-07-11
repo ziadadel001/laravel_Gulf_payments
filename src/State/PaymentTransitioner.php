@@ -11,6 +11,7 @@ use Gulf\Payments\Data\FlowResult;
 use Gulf\Payments\Data\Money;
 use Gulf\Payments\Data\NormalizedEvent;
 use Gulf\Payments\Enums\PaymentStatus;
+use Gulf\Payments\Events\CardSaved;
 use Gulf\Payments\Events\PaymentAuthorized;
 use Gulf\Payments\Events\PaymentBalanceCharged;
 use Gulf\Payments\Events\PaymentCanceled;
@@ -286,6 +287,58 @@ final class PaymentTransitioner
     }
 
     /**
+     * v2.0.0 Wave 1 — the RATIFIED refund-reversal recompute, applied ONLY here
+     * so the transitioner stays the sole ledger writer (SPEC §5.4). When a
+     * refund that previously counted against the charge FAILS or is CANCELED,
+     * RefundSync calls this with that refund's amount: the cumulative
+     * amount_refunded is recomputed as max(0, current − reversedAmount) and the
+     * status is re-derived from the amount ledger (refundStatusFor), which walks
+     * the new reversal edges (partially_refunded→succeeded, refunded→
+     * partially_refunded, refunded→succeeded) and re-fires the matching
+     * PaymentSucceeded / PaymentPartiallyRefunded lifecycle event.
+     *
+     * Idempotency is guaranteed UPSTREAM by RefundSync's double-gate (it only
+     * calls this on a refund row moving FROM a countsAgainstCharge status TO
+     * failed/canceled, and only when schema.refunds is ON), so this deliberately
+     * does NOT consult the monotonic stale guard — a reversal is a corrective
+     * ledger write, not a status-progression event. Returns true when the row
+     * changed; false when the (recomputed) transition is illegal.
+     */
+    public function applyRefundReversal(
+        PaymentRecord $record,
+        Money $reversedAmount,
+        string $cause = 'webhook',
+        ?string $eventId = null,
+    ): bool {
+        $current = $record->amountRefunded();
+        $newMinor = max(0, $current->minorUnits() - $reversedAmount->minorUnits());
+        $newRefunded = Money::ofMinor($newMinor, $current->currency());
+
+        $from = $record->status();
+        $target = $this->machine->refundStatusFor($record->amountCaptured(), $newRefunded);
+
+        if (! $this->machine->canTransition($from, $target)) {
+            return $this->reject($record, 'illegal');
+        }
+
+        $before = $this->ledgerSnapshot($record);
+
+        $this->applyLedger($record, null, null, $newRefunded);
+
+        $record->setStatus($target);
+
+        $this->repository->save($record);
+
+        $this->appendLedger($record, $before, $eventId);
+
+        $this->emitFor($target, $record, $from, $cause, $eventId);
+
+        $this->metrics->increment('payments.transition.applied');
+
+        return true;
+    }
+
+    /**
      * Overlay any non-null ledger figures from the result/event onto the record.
      * Absent (null) figures leave the existing ledger untouched.
      */
@@ -340,7 +393,14 @@ final class PaymentTransitioner
             PaymentStatus::Processing => PaymentProcessing::class,
             PaymentStatus::Authorized,
             PaymentStatus::RequiresCapture => PaymentAuthorized::class,
-            PaymentStatus::Succeeded => PaymentSucceeded::class,
+            // WAVE 2 (save_card): a save_card row reaching Succeeded means "card
+            // saved", NOT "money charged" (amount 0) — announce the DISTINCT
+            // CardSaved so a ->onSucceeded / global PaymentSucceeded money-charge
+            // listener is never conflated with a zero-amount card vaulting. The
+            // flow name is compared as a literal to avoid a State -> Flows import.
+            PaymentStatus::Succeeded => $record->flow() === 'save_card'
+                ? CardSaved::class
+                : PaymentSucceeded::class,
             PaymentStatus::Failed => PaymentFailed::class,
             PaymentStatus::Canceled => PaymentCanceled::class,
             PaymentStatus::Expired => PaymentExpired::class,

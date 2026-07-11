@@ -16,6 +16,15 @@
  * present, hand it to your own gateway JS (e.g. Stripe.js's
  * confirmCardPayment) via the onRequiresAction callback. When redirect_url is
  * present the default behaviour is a full-page redirect.
+ *
+ * v2.0.0 Wave 2 (save_card): a SetupIntent-backed save_card row confirms a
+ * seti_..._secret with a DIFFERENT Stripe.js call than a charge —
+ * stripe.confirmCardSetup(), NOT stripe.confirmCardPayment(). A
+ * `<x-payments::confirm data-mode="setup">` marks such an element; autoBind()
+ * surfaces that mode on the requires-action CustomEvent (detail.mode) and, for
+ * setup mode, dispatches a distinct `payments:requires-setup` event so app code
+ * calls confirmCardSetup for the seti_ secret. The polling contract itself is
+ * gateway-agnostic and identical for both modes.
  */
 
 /**
@@ -178,11 +187,23 @@ export function autoBind(root) {
 
         const pollIntervalMs = Number(el.getAttribute('data-poll-interval') || 3000);
 
+        // v2.0.0 Wave 2: 'setup' marks a save_card (SetupIntent) element whose
+        // seti_ secret must be confirmed with stripe.confirmCardSetup, not
+        // confirmCardPayment. Defaults to 'payment' (a normal charge) so existing
+        // elements are byte-identical.
+        const mode = el.getAttribute('data-mode') || 'payment';
+
         confirmPayment({
             statusUrl,
             pollIntervalMs,
             onRequiresAction: (body) => {
-                el.dispatchEvent(new CustomEvent('payments:requires-action', { detail: body, bubbles: true }));
+                const detail = { ...body, mode };
+
+                // For a save_card element, surface a DISTINCT requires-setup event so
+                // app code calls stripe.confirmCardSetup(client_secret) rather than
+                // confirmCardPayment(client_secret) on the seti_ secret.
+                const eventName = mode === 'setup' ? 'payments:requires-setup' : 'payments:requires-action';
+                el.dispatchEvent(new CustomEvent(eventName, { detail, bubbles: true }));
 
                 if (!body.client_secret && body.redirect_url) {
                     window.location.assign(body.redirect_url);

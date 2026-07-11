@@ -5,10 +5,15 @@ declare(strict_types=1);
 namespace Gulf\Payments\Tests\Feature\Conformance;
 
 use Gulf\Payments\Contracts\GatewayDriver;
+use Gulf\Payments\Data\ConnectAccountRequest;
 use Gulf\Payments\Data\FlowContext;
 use Gulf\Payments\Data\Money;
 use Gulf\Payments\Data\NormalizedEvent;
+use Gulf\Payments\Data\RefundRequest;
+use Gulf\Payments\Enums\AccountType;
 use Gulf\Payments\Enums\PaymentStatus;
+use Gulf\Payments\Enums\RefundReason;
+use Gulf\Payments\Enums\RefundStatus;
 use Gulf\Payments\Exceptions\UnmappedGatewayStatus;
 use Gulf\Payments\Testing\DriverConformanceTest;
 use Gulf\Payments\Testing\FakeGatewayDriver;
@@ -61,6 +66,7 @@ final class FakeGatewayConformanceTest extends DriverConformanceTest
             'Capture' => fn (GatewayDriver $driver) => $driver->capture('pi_fake_probe'),
             'Void' => fn (GatewayDriver $driver) => $driver->void('pi_fake_probe'),
             'Refund' => fn (GatewayDriver $driver) => $driver->refund('pi_fake_probe'),
+            'ConnectedAccounts' => fn (GatewayDriver $driver) => $driver->createAccount(new ConnectAccountRequest(type: AccountType::Express)),
         ];
     }
 
@@ -133,6 +139,69 @@ final class FakeGatewayConformanceTest extends DriverConformanceTest
                 ]),
             ],
         ];
+    }
+
+    protected function refundRoundTripFixtures(): array
+    {
+        return [
+            [
+                'request' => new RefundRequest(
+                    paymentIntentReference: 'pi_fake_refund_roundtrip',
+                    amount: Money::ofMinor(2500, 'USD'),
+                    reason: RefundReason::RequestedByCustomer,
+                    idempotencyKey: 'refund-roundtrip-fake',
+                ),
+                'expectedStatus' => RefundStatus::Succeeded,
+                'expectedGatewayReference' => 'pi_fake_refund_roundtrip',
+            ],
+        ];
+    }
+
+    protected function setupIntentRoundTripFixtures(): array
+    {
+        // createSetupIntent() produces seti_fake_<hash>; the fake's programmed
+        // webhook parser keys on the payload's 'reference' — so a setup_intent
+        // event built from that seti_ round-trips back to the SAME reference.
+        return [
+            [
+                'context' => $this->context('conformance-roundtrip-seti'),
+                'payload' => fn (string $ref): string => (string) json_encode([
+                    'event_id' => 'evt_seti_'.substr(md5($ref), 0, 12),
+                    'reference' => $ref,
+                    'status' => 'succeeded',
+                ]),
+            ],
+        ];
+    }
+
+    protected function connectWebhookFixtures(): array
+    {
+        // The fake's default parseConnectWebhook() lifts connectedAccountId from
+        // the payload's top-level 'account'.
+        return [
+            [
+                'payload' => (string) json_encode([
+                    'id' => 'evt_connect_fake_1',
+                    'type' => 'account.updated',
+                    'account' => 'acct_fake_conformance_1',
+                    'data' => ['object' => ['id' => 'acct_fake_conformance_1', 'object' => 'account', 'charges_enabled' => true, 'payouts_enabled' => true]],
+                ]),
+                'headers' => [],
+                'expectedAccount' => 'acct_fake_conformance_1',
+            ],
+        ];
+    }
+
+    protected function observeScopedOp(): ?\Closure
+    {
+        // retrieve() consumes the one-shot scope and records it into
+        // FakeGatewayDriver::$lastScopedAccount — so the kit can assert the op
+        // observed the armed scope, then observed null (cleared) on the next call.
+        return function (GatewayDriver $driver): ?string {
+            $driver->retrieve('pi_fake_scope_probe');
+
+            return $driver instanceof FakeGatewayDriver ? $driver->lastScopedAccount : null;
+        };
     }
 
     private function context(string $idempotencyKey): FlowContext

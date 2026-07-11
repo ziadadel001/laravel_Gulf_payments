@@ -19,6 +19,12 @@ use Illuminate\Support\Facades\Route;
 | The {gateway} segment selects the driver: POST {prefix}/{gateway}, e.g.
 | POST payments/webhook/stripe.
 |
+| v2.0.0 Wave 3 (Connect): a SECOND route POST {prefix}/{gateway}/connect ingests
+| the SEPARATE Stripe Connect webhook stream (verified against its OWN signing
+| secret). It registers ONLY when config('payments.gateways.stripe.connect.
+| webhook_secret') is non-empty — no dead route exists for a v1/non-connect
+| install. (This whole file already loads only when payments.webhooks.enabled.)
+|
 */
 
 $prefix = (string) config('payments.webhooks.prefix', 'payments/webhook');
@@ -29,3 +35,11 @@ $middleware = config('payments.webhooks.middleware', ['api']);
 Route::post($prefix.'/{gateway}', WebhookController::class)
     ->middleware($middleware)
     ->name('payments.webhook');
+
+$connectSecret = config('payments.gateways.stripe.connect.webhook_secret');
+
+if (is_string($connectSecret) && $connectSecret !== '') {
+    Route::post($prefix.'/{gateway}/connect', [WebhookController::class, 'connect'])
+        ->middleware($middleware)
+        ->name('payments.webhook.connect');
+}

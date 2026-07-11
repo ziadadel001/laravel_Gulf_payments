@@ -2,9 +2,11 @@
 
 declare(strict_types=1);
 
+use Gulf\Payments\Data\ConnectContext;
 use Gulf\Payments\Data\Customer;
 use Gulf\Payments\Data\FlowContext;
 use Gulf\Payments\Data\Money;
+use Gulf\Payments\Enums\ChargeModel;
 use Gulf\Payments\Enums\PaymentStatus;
 use Gulf\Payments\Exceptions\PaymentDeclinedException;
 use Gulf\Payments\Gateways\Stripe\StripeConfig;
@@ -93,6 +95,7 @@ function ctx(Money $amount, array $overrides = []): FlowContext
         paymentMethod: $overrides['paymentMethod'] ?? null,
         metadata: $overrides['metadata'] ?? [],
         offSession: $overrides['offSession'] ?? null,
+        connect: $overrides['connect'] ?? null,
     );
 }
 
@@ -335,3 +338,284 @@ it('maps a CardException thrown by the SDK to PaymentDeclinedException', functio
 
     $gateway->createIntent(ctx(Money::of('10.00', 'USD')));
 })->throws(PaymentDeclinedException::class);
+
+// --- v2.0.0 Wave 4: the Connect charge-model branch of the frozen primitives ---
+
+function captureCreate(): array
+{
+    $captured = null;
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('create')->once()->andReturnUsing(function ($params, $opts) use (&$captured) {
+        $captured = ['params' => $params, 'opts' => $opts];
+
+        return PaymentIntent::constructFrom(gwFixture('payment_intent_succeeded'));
+    });
+
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    return [$gateway, function () use (&$captured) {
+        return $captured;
+    }];
+}
+
+it('createIntent DIRECT charge sends application_fee_amount + the Stripe-Account header', function () {
+    [$gateway, $captured] = captureCreate();
+
+    // The idempotency key is already acct-dimensioned upstream by the manager.
+    $connect = new ConnectContext(
+        accountId: 'acct_seller',
+        model: ChargeModel::Direct,
+        applicationFee: Money::ofMinor(1000, 'USD'),
+    );
+    $gateway->createIntent(ctx(Money::of('100.00', 'USD'), [
+        'idempotencyKey' => 'ord-1|a11:acct_seller',
+        'connect' => $connect,
+    ]));
+
+    $c = $captured();
+    expect($c['params']['application_fee_amount'])->toBe(1000)
+        ->and($c['params'])->not->toHaveKey('transfer_data')
+        ->and($c['params'])->not->toHaveKey('on_behalf_of')
+        ->and($c['opts'])->toBe(['idempotency_key' => 'ord-1|a11:acct_seller', 'stripe_account' => 'acct_seller']);
+});
+
+it('createIntent DESTINATION charge sends transfer_data + on_behalf_of + fee and NO header', function () {
+    [$gateway, $captured] = captureCreate();
+
+    $connect = new ConnectContext(
+        accountId: 'acct_seller',
+        model: ChargeModel::Destination,
+        applicationFee: Money::ofMinor(1000, 'USD'),
+        onBehalfOf: 'acct_seller',
+        transferAmount: Money::ofMinor(9000, 'USD'),
+    );
+    $gateway->createIntent(ctx(Money::of('100.00', 'USD'), ['connect' => $connect]));
+
+    $c = $captured();
+    expect($c['params']['transfer_data'])->toBe(['destination' => 'acct_seller', 'amount' => 9000])
+        ->and($c['params']['on_behalf_of'])->toBe('acct_seller')
+        ->and($c['params']['application_fee_amount'])->toBe(1000)
+        ->and($c['opts'])->toBe(['idempotency_key' => 'idem-key-1'])
+        ->and($c['opts'])->not->toHaveKey('stripe_account');
+});
+
+it('createIntent DESTINATION omits transfer_data[amount] when no transfer amount is given', function () {
+    [$gateway, $captured] = captureCreate();
+
+    $connect = new ConnectContext(
+        accountId: 'acct_seller',
+        model: ChargeModel::Destination,
+        onBehalfOf: 'acct_seller',
+    );
+    $gateway->createIntent(ctx(Money::of('100.00', 'USD'), ['connect' => $connect]));
+
+    expect($captured()['params']['transfer_data'])->toBe(['destination' => 'acct_seller']);
+});
+
+it('createIntent SEPARATE charge tags transfer_group and sends a normal platform charge (NO header)', function () {
+    [$gateway, $captured] = captureCreate();
+
+    $connect = new ConnectContext(
+        accountId: '',
+        model: ChargeModel::SeparateTransfer,
+        transferGroup: 'grp_9',
+    );
+    $gateway->createIntent(ctx(Money::of('100.00', 'USD'), ['connect' => $connect]));
+
+    $c = $captured();
+    expect($c['params']['transfer_group'])->toBe('grp_9')
+        ->and($c['params'])->not->toHaveKey('transfer_data')
+        ->and($c['params'])->not->toHaveKey('application_fee_amount')
+        ->and($c['opts'])->toBe(['idempotency_key' => 'idem-key-1'])
+        ->and($c['opts'])->not->toHaveKey('stripe_account');
+});
+
+it('authorize DIRECT charge holds with manual capture + application_fee + the header', function () {
+    $captured = null;
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('create')->once()->andReturnUsing(function ($params, $opts) use (&$captured) {
+        $captured = ['params' => $params, 'opts' => $opts];
+
+        return PaymentIntent::constructFrom(gwFixture('payment_intent_requires_capture'));
+    });
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $connect = new ConnectContext(
+        accountId: 'acct_seller',
+        model: ChargeModel::Direct,
+        applicationFee: Money::ofMinor(1000, 'USD'),
+    );
+    $gateway->authorize(ctx(Money::of('100.00', 'USD'), [
+        'idempotencyKey' => 'hold-1|a11:acct_seller',
+        'connect' => $connect,
+    ]));
+
+    expect($captured['params']['capture_method'])->toBe('manual')
+        ->and($captured['params']['application_fee_amount'])->toBe(1000)
+        ->and($captured['opts'])->toBe(['idempotency_key' => 'hold-1|a11:acct_seller', 'stripe_account' => 'acct_seller']);
+});
+
+it('createIntent is BYTE-IDENTICAL on the no-connect path (params + opts unchanged, no connect keys)', function () {
+    [$gateway, $captured] = captureCreate();
+
+    // Same call as the very first test, but connect === null: proves the additive
+    // branch never perturbs the frozen no-connect path.
+    $gateway->createIntent(ctx(
+        Money::of('125.00', 'USD'),
+        ['customer' => new Customer('cus_123'), 'metadata' => ['order_id' => 7]],
+    ));
+
+    $c = $captured();
+    expect($c['params']['amount'])->toBe(12500)
+        ->and($c['params']['currency'])->toBe('usd')
+        ->and($c['params']['customer'])->toBe('cus_123')
+        ->and($c['params']['capture_method'])->toBe('automatic')
+        ->and($c['params'])->not->toHaveKey('application_fee_amount')
+        ->and($c['params'])->not->toHaveKey('transfer_data')
+        ->and($c['params'])->not->toHaveKey('on_behalf_of')
+        ->and($c['params'])->not->toHaveKey('transfer_group')
+        ->and($c['opts'])->toBe(['idempotency_key' => 'idem-key-1'])
+        ->and($c['opts'])->not->toHaveKey('stripe_account');
+});
+
+it('DIRECT charge does NOT forward transfer_group (the pi_ is on the connected account — NIT)', function () {
+    [$gateway, $captured] = captureCreate();
+
+    // ->directTo()->transferGroup() composes a Direct ConnectContext carrying a
+    // transferGroup; the driver must NOT forward it on the direct branch (funds are
+    // the seller's; the platform never creates a transfer to group here).
+    $connect = new ConnectContext(
+        accountId: 'acct_seller',
+        model: ChargeModel::Direct,
+        applicationFee: Money::ofMinor(1000, 'USD'),
+        transferGroup: 'grp_1',
+    );
+    $gateway->createIntent(ctx(Money::of('100.00', 'USD'), [
+        'idempotencyKey' => 'ord-1|a11:acct_seller',
+        'connect' => $connect,
+    ]));
+
+    $c = $captured();
+    expect($c['params']['application_fee_amount'])->toBe(1000)
+        ->and($c['params'])->not->toHaveKey('transfer_group')
+        ->and($c['opts'])->toBe(['idempotency_key' => 'ord-1|a11:acct_seller', 'stripe_account' => 'acct_seller']);
+});
+
+// --- v2.0.0 Wave 4.1 (Ruling A): follow-up header replay via the one-shot scope ---
+
+it('capture on a scoped DIRECT hold replays the header AND acct-dimensions the key', function () {
+    $captured = null;
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('capture')->once()->andReturnUsing(function ($id, $params, $opts = []) use (&$captured) {
+        $captured = $opts;
+
+        return PaymentIntent::constructFrom(gwFixture('payment_intent_succeeded'));
+    });
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $gateway->forConnectedAccount('acct_seller');
+    $gateway->capture('pi_3Hold00000000000001', Money::ofMinor(10000, 'USD'));
+
+    expect($captured)->toBe([
+        'idempotency_key' => 'cap:acct_seller:pi_3Hold00000000000001:10000',
+        'stripe_account' => 'acct_seller',
+    ]);
+});
+
+it('void on a scoped DIRECT auth replays the header AND acct-dimensions the key', function () {
+    $captured = null;
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('cancel')->once()->andReturnUsing(function ($id, $params, $opts = []) use (&$captured) {
+        $captured = $opts;
+
+        return PaymentIntent::constructFrom(['id' => 'pi_x', 'object' => 'payment_intent', 'status' => 'canceled', 'currency' => 'usd', 'amount' => 1000]);
+    });
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $gateway->forConnectedAccount('acct_seller');
+    $gateway->void('pi_x');
+
+    expect($captured)->toBe(['idempotency_key' => 'void:acct_seller:pi_x', 'stripe_account' => 'acct_seller']);
+});
+
+it('legacy refund on a scoped DIRECT charge replays the header AND acct-dimensions the key', function () {
+    $captured = null;
+    $service = Mockery::mock(RefundService::class);
+    $service->shouldReceive('create')->once()->andReturnUsing(function ($params, $opts = []) use (&$captured) {
+        $captured = $opts;
+
+        return Refund::constructFrom(gwFixture('refund'));
+    });
+    [$gateway] = makeGateway(['refunds' => $service]);
+
+    $gateway->forConnectedAccount('acct_seller');
+    $gateway->refund('pi_3Success0000000001', Money::ofMinor(5000, 'USD'), 'requested_by_customer');
+
+    expect($captured)->toBe([
+        'idempotency_key' => 'refund:acct_seller:pi_3Success0000000001:5000:requested_by_customer',
+        'stripe_account' => 'acct_seller',
+    ]);
+});
+
+it('retrieve on a scoped DIRECT row replays the Stripe-Account header (no key — a read)', function () {
+    $captured = null;
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('retrieve')->once()->andReturnUsing(function ($id, $params = [], $opts = []) use (&$captured) {
+        $captured = ['params' => $params, 'opts' => $opts];
+
+        return PaymentIntent::constructFrom(gwFixture('payment_intent_succeeded'));
+    });
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $gateway->forConnectedAccount('acct_seller');
+    $gateway->retrieve('pi_x');
+
+    expect($captured['opts'])->toBe(['stripe_account' => 'acct_seller'])
+        ->and($captured['params'])->toBe(['expand' => ['latest_charge.balance_transaction']]);
+});
+
+it('the scope is ONE-SHOT: the second (unarmed) capture sends NO header and the BYTE-IDENTICAL key', function () {
+    $captured = [];
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('capture')->twice()->andReturnUsing(function ($id, $params, $opts = []) use (&$captured) {
+        $captured[] = $opts;
+
+        return PaymentIntent::constructFrom(gwFixture('payment_intent_succeeded'));
+    });
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $gateway->forConnectedAccount('acct_seller');
+    $gateway->capture('pi_x', Money::ofMinor(10000, 'USD'));   // scoped
+    $gateway->capture('pi_x', Money::ofMinor(10000, 'USD'));   // no fresh scope
+
+    expect($captured[0])->toBe(['idempotency_key' => 'cap:acct_seller:pi_x:10000', 'stripe_account' => 'acct_seller'])
+        ->and($captured[1])->toBe(['idempotency_key' => 'cap:pi_x:10000']);   // BYTE-IDENTICAL no-connect key
+});
+
+it('an exception during a scoped op still CLEARS the scope (finally) — the next op sends no header', function () {
+    $captured = [];
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('capture')->twice()->andReturnUsing(function ($id, $params, $opts = []) use (&$captured) {
+        $captured[] = $opts;
+
+        if (count($captured) === 1) {
+            throw CardException::factory('declined', 402, null, null, null, 'card_declined', 'generic_decline');
+        }
+
+        return PaymentIntent::constructFrom(gwFixture('payment_intent_succeeded'));
+    });
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $gateway->forConnectedAccount('acct_seller');
+
+    try {
+        $gateway->capture('pi_x');
+    } catch (PaymentDeclinedException) {
+        // expected — the scope must still be cleared by the finally.
+    }
+
+    $gateway->capture('pi_x');
+
+    expect($captured[0])->toBe(['idempotency_key' => 'cap:acct_seller:pi_x:full', 'stripe_account' => 'acct_seller'])
+        ->and($captured[1])->toBe(['idempotency_key' => 'cap:pi_x:full']);   // scope was NOT stranded by the throw
+});

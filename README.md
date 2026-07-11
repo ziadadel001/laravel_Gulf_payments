@@ -334,7 +334,8 @@ implicit side effects of the builder:
 ```php
 Payments::capture($uuid, Money::ofMinor(3000, 'USD')); // partial or full (null)
 Payments::void($uuid);                                  // release an uncaptured hold
-Payments::refund($uuid, Money::of('5.00', 'USD'), 'requested_by_customer');
+Payments::refund($uuid, Money::of('5.00', 'USD'), 'requested_by_customer'); // legacy one-shot
+Payments::refunds()->of($uuid)->fullAmount()->execute();                    // v2 sub-manager (below)
 Payments::settleBalance($uuid);                         // charge the saved balance
 Payments::chargeSubscription($subscriptionUuid);        // off-session-charge the next renewal period
 
@@ -342,12 +343,163 @@ Payments::find($uuid);                                  // ?PaymentRecord — a 
 Payments::gateway('stripe')->capture($ref, $amount);    // raw driver primitive
 ```
 
+### Refunds
+
+Two surfaces. `Payments::refund($uuid, ?Money, ?string $reason)` is the
+byte-stable one-shot. `Payments::refunds()` is the complete v2 lifecycle — a
+fluent builder with **row-first `uuid7` idempotency** (persist a `payment_refunds`
+row *before* the gateway call), refund reasons, refund-by-charge, listing,
+retrieve, and a tightened cancel:
+
+```php
+use Gulf\Payments\Enums\RefundReason;
+
+Payments::refunds()->of($uuid)->fullAmount()->execute();          // full
+Payments::refunds()->of($uuid)
+    ->amount(Money::of('15.00', 'USD'))
+    ->reason(RefundReason::RequestedByCustomer)
+    ->execute();                                                  // partial + reason
+
+Payments::refunds()->list($uuid);        // Collection<Data\RefundDetail> (local-first when the module is on)
+Payments::refunds()->retrieve($re);      // one refund by re_
+Payments::refunds()->cancel($re);        // ONLY a requires_action refund — clear exception otherwise
+```
+
+- **Idempotency:** a retry passes the same `->idempotencyKey($k)` (reuses the
+  row, charges the ledger once); a genuinely new refund omits it (fresh `uuid7`,
+  new row) — so two identical partial refunds both land. This closes the v1
+  same-amount-partial limitation for the sub-manager path.
+- **Cancel + reversal:** canceling (or a failed refund) decrements
+  `amount_refunded` back through the transitioner — the sole ratified **breaking**
+  change in v2.0.0 adds three state-machine reversal edges so a fully-reversed
+  refund returns to `succeeded`.
+- **Degrade-to-primitive:** a driver without `SupportsRefundManagement` falls
+  back to the frozen `refund()` automatically.
+- Events: `RefundCreated` (unchanged) + `RefundSucceeded` / `RefundFailed` /
+  `RefundCanceled`, all after-commit.
+
+Full guide: [`docs/refunds.md`](docs/refunds.md).
+
 `chargeSubscription()` charges the saved off-session PM for the subscription's
 next period, parents the renewal as a normal `payments` row under the anchor
 charge (so refund/void/dispute work on it unchanged), and advances a dunning
 ladder (`past_due`, `retry_attempt++`, eventually `canceled` +
 `PaymentBalanceSettlementExhausted`) on a hard decline — see
 [Subscriptions / recurring billing](#subscriptions--recurring-billing).
+
+### Customers & the payment-method vault
+
+`Payments::customers()` (v2.0.0 Wave 2) is a first-class customer surface + a
+payment-method vault, opt-in via the `customers` / `vault` schema modules. It rides
+on the OPTIONAL `Contracts\ManagesCustomers` driver side-interface (the frozen
+`GatewayDriver` is untouched) and the `CustomerSync` / `VaultSync` sole-writers.
+**Every list/search/methods op returns a `Collection`, never the driver array shape.**
+
+```php
+$cus = Payments::customers()->create($profile, $user);   // + local mirror
+Payments::customers()->createOrGet($user);               // idempotent + race-safe (owner-unique)
+Payments::customers()->attach($cus->reference, 'pm_123'); // fills brand/last4/exp/fingerprint
+Payments::customers()->setDefault($cus->reference, 'pm_123'); // invoice_settings.default_payment_method
+Payments::customers()->paymentMethods($cus->reference);  // Collection<PaymentMethod>
+```
+
+- **Platform-only (v2.0.0):** a connected-account context is rejected (deferred to v2.1).
+- **Closes the v1 vault-null caveat #2** — card columns are now populated.
+- **Stripe Search** (`search(onGateway: true)`) is eventually consistent (~1 min) and
+  not available in all regions; the default local-first search is read-after-write correct.
+- Events (after-commit): `CustomerCreated/Updated/Deleted`, `PaymentMethodAttached/
+  Detached/Updated`. The `customer.*` / `payment_method.*` webhooks are a claim-first
+  **side branch** that never touches the transitioner.
+
+Full guide: [`docs/customers.md`](docs/customers.md).
+
+### Save a card (`save_card`)
+
+The `save_card` flow tokenizes a card against a customer with **no money movement**
+(a Stripe SetupIntent), via `Payments::customers()->saveCard()`:
+
+```php
+$pending = Payments::customers()->saveCard($user, ['return_url' => 'https://app.test/return']);
+// $0 row, flow='save_card', keyed on the seti_; RequiresAction/Processing → Succeeded.
+```
+
+It traverses only pre-existing state-machine edges, harvests the `pm_` on
+`setup_intent.succeeded` (mainline webhook, `findByReference(seti_)`), and fires the
+distinct **`CardSaved`** (not `PaymentSucceeded`) — so `isPaid()` / `totalPaid()` and
+`->onSucceeded` never treat a $0 save-card as a charge. Front end: mark the confirm
+element `data-mode="setup"` so `confirm.js` confirms the seti_ secret with
+`stripe.confirmCardSetup`. Full guide: [`docs/save-card.md`](docs/save-card.md).
+
+### Connected accounts (`Payments::connect()`)
+
+`Payments::connect()` (v2.0.0 Wave 3) is a first-class **Stripe Connect account**
+surface — onboarding + CRUD + hosted links — opt-in via the `connected_accounts`
+schema module. It rides on the OPTIONAL `Contracts\SupportsConnectedAccounts` driver
+side-interface (the frozen `GatewayDriver` is untouched) and the
+`ConnectedAccountSync` sole-writer. **Platform-key** in this wave (no `Stripe-Account`
+header); account CRUD is platform-scoped.
+
+```php
+use Gulf\Payments\Data\ConnectAccountRequest;
+use Gulf\Payments\Enums\AccountType;
+
+$account = Payments::connect()->createAccount(new ConnectAccountRequest(
+    type: AccountType::Express, country: 'US', email: 'seller@example.test', owner: $seller,
+));                                                       // + local mirror, ConnectedAccountCreated
+
+$link = Payments::connect()->onboardingLink($account->reference, $refreshUrl, $returnUrl);
+return redirect()->away($link->url);                     // single-use, short-lived, NEVER persisted
+
+Payments::connect()->syncAccount($account->reference);   // force retrieve + upsert
+Payments::connect()->rejectAccount($ref, 'fraud');       // reason validated: {fraud, terms_of_service, other}
+Payments::connect()->listAccounts(new ConnectAccountQuery); // Collection (local-first when the module is on)
+```
+
+- **Separate connect webhook stream** — `POST {prefix}/{gateway}/connect`, verified
+  against `STRIPE_CONNECT_WEBHOOK_SECRET` (distinct from the main secret) and registered
+  **only when that secret is non-empty**. `account.updated` / `account.application.deauthorized`
+  are a claim-first **side branch** that never touches the transitioner. The stored
+  `event_id` is **acct-prefixed** (`"$acct:$evt"`) so the same `evt_` id under two
+  accounts never collides — **zero core migration**.
+- **`ConnectedAccountReady` fires exactly once** on the `charges && payouts` `false→true`
+  flip (redelivery-safe, no marker column). Also `Created/Updated/Restricted/Deauthorized`.
+
+#### Charge models (Wave 4)
+
+Three fluent builder verbs turn any flow into a Connect charge — the **same
+`PaymentIntent` lifecycle**, different request params chosen at **runtime** (no new flow
+classes, no new driver interface method). They ride a trailing-nullable
+`FlowContext.$connect` into the **frozen** `createIntent()` / `authorize()` primitives, so
+a charge with **no** verb is **byte-identical** to a platform charge.
+
+```php
+use Gulf\Payments\Data\Money;
+
+// DIRECT — pi_ ON the connected account (Stripe-Account header + application_fee_amount).
+Payments::flow('pay_now')->charge(Money::of('100.00','USD'))
+    ->directTo('acct_seller', Money::of('10.00','USD'))->execute();
+
+// DESTINATION — pi_ on the PLATFORM (transfer_data[destination] + on_behalf_of + fee; NO header).
+Payments::flow('pay_now')->charge(Money::of('100.00','USD'))
+    ->onBehalfOf('acct_seller', transferTo: Money::of('90.00','USD'), fee: Money::of('10.00','USD'))->execute();
+
+// SEPARATE — a normal platform charge tagged with a transfer_group (the transfer op is Wave 5).
+Payments::flow('pay_now')->charge(Money::of('100.00','USD'))->transferGroup('order_9021')->execute();
+```
+
+- A **direct** charge persists `payments.connected_account_id` (opt-in `connected_accounts`
+  module column) so capture/void/refund/retrieve/reconcile **replay** the `Stripe-Account`
+  header; the charge-creation idempotency key is **acct-dimensioned**. Refunding a direct
+  charge via `Payments::refunds()->of($uuid)->execute()` replays the header (the frozen
+  `refund()` primitive is untouched).
+- **Boot-time gate:** a flow that carries a `connect` block fails on deploy if the driver
+  disclaims `Capability::DirectCharge` / `DestinationCharge`.
+- **Not yet:** transfers / payouts / application-fee refunds and the full refund-on-connect
+  matrix are **Wave 5**.
+
+Full guides: [`docs/connect/onboarding.md`](docs/connect/onboarding.md),
+[`docs/connect/webhooks.md`](docs/connect/webhooks.md),
+[`docs/connect/choosing-a-charge-model.md`](docs/connect/choosing-a-charge-model.md).
 
 ## Business presets
 
@@ -389,7 +541,7 @@ makes zero extra queries.
 | --- | --- | --- | --- |
 | Customers | `schema.customers` / `PAYMENTS_SCHEMA_CUSTOMERS` | `payment_customers` | Gateway customer identities per owner, opportunistically upserted. |
 | Vault | `schema.vault` / `PAYMENTS_SCHEMA_VAULT` | `payment_methods` | Saved cards (type/brand/last4/exp/fingerprint columns; enrichment is v2 — see below). |
-| Refunds | `schema.refunds` / `PAYMENTS_SCHEMA_REFUNDS` | `payment_refunds` | A per-refund row (id/amount/status/reason), upserted from both the API path and the webhook path. |
+| Refunds | `schema.refunds` / `PAYMENTS_SCHEMA_REFUNDS` | `payment_refunds` | A per-refund row (id/amount/status/reason + v2 idempotency key, charge ref, failure reason, `canceled_at`, `fr_`/`trr_`, connected account), upserted from the API path (`Payments::refunds()`, row-first) and the webhook path. |
 | Disputes | `schema.disputes` / `PAYMENTS_SCHEMA_DISPUTES` | `payment_disputes` | Chargeback rows; drives the `RemindDisputeEvidence` sweep. |
 | Line items | `schema.line_items` / `PAYMENTS_SCHEMA_LINE_ITEMS` | `payment_line_items` | An immutable charge-time snapshot via `->withLineItems()`. |
 | Ledger (Tier-A) | `schema.ledger` / `PAYMENTS_SCHEMA_LEDGER` | `payment_transactions` | A transaction-level audit trail alongside the aggregate ledger. |
@@ -397,6 +549,7 @@ makes zero extra queries.
 | Payouts | `schema.payouts` / `PAYMENTS_SCHEMA_PAYOUTS` | `payment_payouts` | Gateway payout/settlement records. |
 | Fees | `schema.fees` / `PAYMENTS_SCHEMA_FEES` | `payment_fees` | Gateway processing-fee records. |
 | Subscriptions | `schema.subscriptions` / `PAYMENTS_SCHEMA_SUBSCRIPTIONS` | `payment_subscriptions` (+ a `settle_attempts` column on `payments`) | Recurring-billing schedule rows + the settlement retry ceiling (see below). |
+| Connected accounts | `schema.connected_accounts` / `PAYMENTS_SCHEMA_CONNECTED_ACCOUNTS` | `payment_connected_accounts` | Stripe Connect `acct_` mirror per owner (type + `charges/payouts/details` flags, requirements, `deauthorized_at`), upserted from `Payments::connect()` and the `/connect` webhook. Needs `STRIPE_CONNECT_WEBHOOK_SECRET`. |
 
 Publish a module's migrations without selecting a gateway:
 
@@ -408,7 +561,8 @@ php artisan payments:install --full   # every module
 Then flip its flag (`.env` or `config/payments.php`) and `php artisan migrate`.
 `php artisan payments:backfill-refunds` retroactively fills `payment_refunds`
 from already-retained webhook payloads once the module is enabled after the
-fact.
+fact; `php artisan payments:backfill-connected-accounts` does the same for
+`payment_connected_accounts` from retained `account.*` connect payloads.
 
 ## Model traits & scopes
 
@@ -420,6 +574,7 @@ ergonomics without touching the package internals:
 | `Concerns\HasPayments` | Any subject model (Order, Booking, ...) | Read-only: `payments()` (`MorphMany`), `payment()` (latest row), `paymentStatus()`, `isPaid()`, `isPaymentPending()`, `totalPaid()`, `totalRefunded()`. |
 | `Concerns\Payable` | Any subject model | Everything in `HasPayments`, plus write sugar: `pay(?string $flow = null)`, `holdPayment()`, `depositPayment()` — each returns a `PendingPaymentBuilder` pre-attached via `->for($this)`; you still finish with `->execute()`. |
 | `Concerns\HasPaymentMethods` | The model that owns a gateway customer (User/Team/...) | `paymentCustomers()`, `paymentMethods()`, `defaultPaymentMethod()` — reads the opt-in `customers`/`vault` modules. |
+| `Concerns\HasConnectedAccount` | The seller/vendor model (Stripe Connect owner) | `asConnectedAccount()`, `createConnectedAccount(AccountType)`, `connectedAccountReference()` — reads the opt-in `connected_accounts` module (returns `null` when off). |
 | `Concerns\HasPaymentsConnection` | Any optional-schema-module model | Routes the model onto `config('payments.persistence.connection')` when set, else its own default connection. |
 
 ```php

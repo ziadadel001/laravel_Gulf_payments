@@ -5,17 +5,24 @@ declare(strict_types=1);
 namespace Gulf\Payments\Tests\Feature\Conformance;
 
 use Gulf\Payments\Contracts\GatewayDriver;
+use Gulf\Payments\Data\ConnectAccountRequest;
 use Gulf\Payments\Data\FlowContext;
 use Gulf\Payments\Data\Money;
+use Gulf\Payments\Data\RefundRequest;
+use Gulf\Payments\Enums\AccountType;
 use Gulf\Payments\Enums\PaymentStatus;
+use Gulf\Payments\Enums\RefundReason;
+use Gulf\Payments\Enums\RefundStatus;
 use Gulf\Payments\Gateways\Stripe\StripeConfig;
 use Gulf\Payments\Gateways\Stripe\StripeErrorMapper;
 use Gulf\Payments\Gateways\Stripe\StripeGateway;
 use Gulf\Payments\Gateways\Stripe\StripeStatusMapper;
 use Gulf\Payments\Testing\DriverConformanceTest;
+use Stripe\Account as StripeAccount;
 use Stripe\Checkout\Session as CheckoutSession;
 use Stripe\PaymentIntent;
 use Stripe\Refund;
+use Stripe\SetupIntent;
 use Stripe\StripeClient;
 
 /**
@@ -43,6 +50,15 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
 {
     private const WEBHOOK_SECRET = 'whsec_conformance_test_secret_0000';
 
+    private const CONNECT_WEBHOOK_SECRET = 'whsec_conformance_connect_secret_0';
+
+    /**
+     * Wave 4.1 (Ruling A): the Stripe-Account header the retrieve service double
+     * last observed in its request opts — read by observeScopedOp() to prove the
+     * one-shot connected-account scope round-trips through the real driver.
+     */
+    private ?string $observedRetrieveAccount = null;
+
     protected function makeDriver(): GatewayDriver
     {
         $paymentIntents = $this->serviceDouble([
@@ -57,7 +73,13 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
             'cancel' => fn (string $id, array $params = [], array $opts = []): PaymentIntent => PaymentIntent::constructFrom([
                 'id' => $id, 'object' => 'payment_intent', 'status' => 'canceled', 'currency' => 'usd', 'amount' => 1000,
             ]),
-            'retrieve' => fn (string $id, array $params = []): PaymentIntent => PaymentIntent::constructFrom($this->fixture('payment_intent_succeeded')),
+            'retrieve' => function (string $id, array $params = [], array $opts = []): PaymentIntent {
+                // Wave 4.1 (Ruling A): record the Stripe-Account header the driver
+                // replayed from the one-shot scope (null on the platform path).
+                $this->observedRetrieveAccount = is_string($opts['stripe_account'] ?? null) ? $opts['stripe_account'] : null;
+
+                return PaymentIntent::constructFrom($this->fixture('payment_intent_succeeded'));
+            },
         ]);
 
         $sessions = $this->serviceDouble([
@@ -68,17 +90,40 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
             'create' => fn (array $params, array $opts = []): Refund => Refund::constructFrom($this->fixture('refund')),
         ]);
 
+        $setupIntents = $this->serviceDouble([
+            'create' => fn (array $params, array $opts = []): SetupIntent => SetupIntent::constructFrom([
+                'id' => 'seti_test_conformance_0001',
+                'object' => 'setup_intent',
+                'status' => 'succeeded',
+                'client_secret' => 'seti_test_conformance_0001_secret',
+                'payment_method' => 'pm_test_conformance_0001',
+            ]),
+        ]);
+
+        $accounts = $this->serviceDouble([
+            'create' => fn (array $params, array $opts = []): StripeAccount => StripeAccount::constructFrom([
+                'id' => 'acct_test_conformance_0001',
+                'object' => 'account',
+                'type' => $params['type'] ?? 'express',
+                'charges_enabled' => false,
+                'payouts_enabled' => false,
+                'details_submitted' => false,
+            ]),
+        ]);
+
         $checkout = new class($sessions)
         {
             public function __construct(public object $sessions) {}
         };
 
-        $client = new class($paymentIntents, $checkout, $refunds) extends StripeClient
+        $client = new class($paymentIntents, $checkout, $refunds, $setupIntents, $accounts) extends StripeClient
         {
             public function __construct(
                 private readonly object $paymentIntentsDouble,
                 private readonly object $checkoutDouble,
                 private readonly object $refundsDouble,
+                private readonly object $setupIntentsDouble,
+                private readonly object $accountsDouble,
             ) {}
 
             public function __get($name)
@@ -87,6 +132,8 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
                     'paymentIntents' => $this->paymentIntentsDouble,
                     'checkout' => $this->checkoutDouble,
                     'refunds' => $this->refundsDouble,
+                    'setupIntents' => $this->setupIntentsDouble,
+                    'accounts' => $this->accountsDouble,
                     default => null,
                 };
             }
@@ -104,6 +151,7 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
             'Capture' => fn (GatewayDriver $driver) => $driver->capture('pi_conformance_probe'),
             'Void' => fn (GatewayDriver $driver) => $driver->void('pi_conformance_probe'),
             'Refund' => fn (GatewayDriver $driver) => $driver->refund('pi_conformance_probe'),
+            'ConnectedAccounts' => fn (GatewayDriver $driver) => $driver->createAccount(new ConnectAccountRequest(type: AccountType::Express)),
         ];
     }
 
@@ -201,6 +249,93 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
         ];
     }
 
+    protected function refundRoundTripFixtures(): array
+    {
+        // The refund service double's create() returns the refund.json fixture
+        // (payment_intent pi_3Success0000000001, status succeeded), so the
+        // RefundDetail must round-trip to that parent pi_ and RefundStatus::Succeeded.
+        return [
+            [
+                'request' => new RefundRequest(
+                    paymentIntentReference: 'pi_3Success0000000001',
+                    amount: Money::ofMinor(5000, 'USD'),
+                    reason: RefundReason::RequestedByCustomer,
+                    idempotencyKey: 'refund-roundtrip-stripe',
+                ),
+                'expectedStatus' => RefundStatus::Succeeded,
+                'expectedGatewayReference' => 'pi_3Success0000000001',
+            ],
+        ];
+    }
+
+    protected function setupIntentRoundTripFixtures(): array
+    {
+        // The setupIntents service double's create() returns a seti_ with id
+        // seti_test_conformance_0001; a setup_intent.succeeded event on that SAME
+        // id must be matchable by StripeWebhookParser (object.object === 'setup_intent'
+        // keys on object.id) — the seti_ REFERENCE ROUND-TRIP for save_card.
+        return [
+            [
+                'context' => $this->context('conformance-roundtrip-seti'),
+                'payload' => fn (string $ref): string => (string) json_encode([
+                    'id' => 'evt_conformance_seti_'.substr(md5($ref), 0, 12),
+                    'object' => 'event',
+                    'type' => 'setup_intent.succeeded',
+                    'created' => 1700000000,
+                    'data' => ['object' => [
+                        'id' => $ref,
+                        'object' => 'setup_intent',
+                        'status' => 'succeeded',
+                        'payment_method' => 'pm_test_conformance_0001',
+                    ]],
+                ]),
+                'headers' => fn (string $payload): array => ['Stripe-Signature' => $this->sign($payload)],
+            ],
+        ];
+    }
+
+    protected function connectWebhookFixtures(): array
+    {
+        // account.updated on the SEPARATE connect stream — signed with the CONNECT
+        // secret. parseConnectWebhook must lift connectedAccountId from the event's
+        // top-level 'account' (NOT data.object.id, which for deauthorized would be
+        // the Application). This is the ONLY producer of a non-null connectedAccountId.
+        $payload = (string) json_encode([
+            'id' => 'evt_connect_conformance_1',
+            'object' => 'event',
+            'type' => 'account.updated',
+            'account' => 'acct_test_conformance_0001',
+            'created' => 1700000000,
+            'data' => ['object' => [
+                'id' => 'acct_test_conformance_0001',
+                'object' => 'account',
+                'charges_enabled' => true,
+                'payouts_enabled' => true,
+            ]],
+        ]);
+
+        return [
+            [
+                'payload' => $payload,
+                'headers' => fn (string $p): array => ['Stripe-Signature' => $this->signConnect($p)],
+                'expectedAccount' => 'acct_test_conformance_0001',
+            ],
+        ];
+    }
+
+    protected function observeScopedOp(): ?\Closure
+    {
+        // retrieve() consumes the driver's one-shot scope and replays it as the
+        // Stripe-Account header, which the retrieve double records into
+        // $observedRetrieveAccount — proving the real driver's scope round-trip.
+        return function (GatewayDriver $driver): ?string {
+            $this->observedRetrieveAccount = null;
+            $driver->retrieve('pi_scope_probe');
+
+            return $this->observedRetrieveAccount;
+        };
+    }
+
     /**
      * @param  array<string, callable>  $handlers  method name => callable
      */
@@ -238,6 +373,7 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
             webhookSecret: self::WEBHOOK_SECRET,
             apiVersion: StripeGateway::API_VERSION,
             timeout: 30,
+            connectWebhookSecret: self::CONNECT_WEBHOOK_SECRET,
         );
     }
 
@@ -290,6 +426,19 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
         // the fixture content).
         $timestamp ??= time();
         $signature = hash_hmac('sha256', $timestamp.'.'.$payload, self::WEBHOOK_SECRET);
+
+        return "t={$timestamp},v1={$signature}";
+    }
+
+    /**
+     * A valid Stripe-Signature header value for $payload against the CONNECT
+     * signing secret (parseConnectWebhook verifies against this, never the main
+     * webhook secret).
+     */
+    private function signConnect(string $payload, ?int $timestamp = null): string
+    {
+        $timestamp ??= time();
+        $signature = hash_hmac('sha256', $timestamp.'.'.$payload, self::CONNECT_WEBHOOK_SECRET);
 
         return "t={$timestamp},v1={$signature}";
     }

@@ -5,9 +5,15 @@ declare(strict_types=1);
 namespace Gulf\Payments\Testing;
 
 use Gulf\Payments\Contracts\GatewayDriver;
+use Gulf\Payments\Contracts\SupportsConnectedAccounts;
+use Gulf\Payments\Contracts\SupportsConnectedAccountScoping;
+use Gulf\Payments\Contracts\SupportsRefundManagement;
+use Gulf\Payments\Contracts\SupportsSetupIntents;
 use Gulf\Payments\Data\FlowContext;
+use Gulf\Payments\Data\RefundRequest;
 use Gulf\Payments\Enums\Capability;
 use Gulf\Payments\Enums\PaymentStatus;
+use Gulf\Payments\Enums\RefundStatus;
 use Gulf\Payments\Exceptions\UnmappedGatewayStatus;
 use Gulf\Payments\Exceptions\UnsupportedCapability;
 use Gulf\Payments\PaymentsServiceProvider;
@@ -328,6 +334,266 @@ abstract class DriverConformanceTest extends TestCase
                 "webhookFixtures()[{$i}]: parseWebhook()'s gatewayReference ({$event->gatewayReference}) does not match the reference {$fixture['initiator']}()/wrap produced ({$storedReference}) — the exact class of bug that leaves a row unreachable by webhooks (WAVE3_AUDIT.txt follow-up #1).",
             );
         }
+    }
+
+    /**
+     * v2.0.0 Wave 1 — OPTIONAL refund-surface round-trip fixtures. A driver that
+     * implements Contracts\SupportsRefundManagement overrides this to prove
+     * createRefund() returns a well-formed RefundDetail whose refund reference is
+     * non-empty and whose gatewayReference/status match the expectation. Default
+     * [] (the assertion below skips) so a driver WITHOUT the side-interface — or
+     * one that simply does not opt into this check — is unaffected.
+     *
+     * @return list<array{
+     *     request: RefundRequest,
+     *     expectedStatus?: RefundStatus,
+     *     expectedGatewayReference?: string,
+     * }>
+     */
+    protected function refundRoundTripFixtures(): array
+    {
+        return [];
+    }
+
+    /**
+     * Assertion 6 (Wave 1) — the refund surface round-trips: for every fixture,
+     * createRefund() must yield a RefundDetail carrying a non-empty re_ reference
+     * and (when asserted) the expected status / parent reference. Skipped for a
+     * driver that registers no fixtures.
+     */
+    final public function test_refund_management_round_trip(): void
+    {
+        $fixtures = $this->refundRoundTripFixtures();
+
+        if ($fixtures === []) {
+            self::markTestSkipped('No refundRoundTripFixtures() registered for this driver.');
+        }
+
+        foreach ($fixtures as $i => $fixture) {
+            $driver = $this->makeDriver();
+
+            self::assertInstanceOf(
+                SupportsRefundManagement::class,
+                $driver,
+                "refundRoundTripFixtures()[{$i}] is registered but the driver does not implement SupportsRefundManagement.",
+            );
+
+            $detail = $driver->createRefund($fixture['request']);
+
+            self::assertNotSame(
+                '',
+                $detail->refundReference,
+                "refundRoundTripFixtures()[{$i}]: createRefund() produced an empty refund reference.",
+            );
+
+            if (isset($fixture['expectedStatus'])) {
+                self::assertSame(
+                    $fixture['expectedStatus'],
+                    $detail->status,
+                    "refundRoundTripFixtures()[{$i}]: createRefund() status did not match the expected RefundStatus.",
+                );
+            }
+
+            if (isset($fixture['expectedGatewayReference'])) {
+                self::assertSame(
+                    $fixture['expectedGatewayReference'],
+                    $detail->gatewayReference,
+                    "refundRoundTripFixtures()[{$i}]: RefundDetail::\$gatewayReference did not round-trip to the parent payment reference.",
+                );
+            }
+        }
+    }
+
+    /**
+     * v2.0.0 Wave 2 — OPTIONAL SetupIntent (save_card) round-trip fixtures. A
+     * driver that implements Contracts\SupportsSetupIntents overrides this so the
+     * createSetupIntent() -> parseWebhook() seti_ round-trip is proven: the seti_ a
+     * createSetupIntent() ACTUALLY produced must be matchable by parseWebhook() of
+     * the corresponding raw setup_intent.* event bytes (the same reference-round-
+     * trip invariant as Assertion 5, but for the save_card mainline). Default []
+     * (the assertion below skips) so a driver WITHOUT the side-interface is
+     * unaffected. Same $payload/$headers shape as webhookFixtures().
+     *
+     * @return list<array{
+     *     context: FlowContext,
+     *     payload: \Closure(string $storedReference): string,
+     *     headers?: array<string, mixed>|\Closure(string $payload): array<string, mixed>,
+     * }>
+     */
+    protected function setupIntentRoundTripFixtures(): array
+    {
+        return [];
+    }
+
+    /**
+     * Assertion 7 (Wave 2) — the seti_ REFERENCE ROUND-TRIP: for every fixture,
+     * createSetupIntent()'s produced seti_ must be matchable by parseWebhook() of
+     * the setup_intent.* event bytes (findByReference(seti_) advances the save_card
+     * row). Guarded by instanceof SupportsSetupIntents so a subclass without the
+     * side-interface skips. Skipped for a driver that registers no fixtures.
+     */
+    final public function test_setup_intent_reference_round_trip(): void
+    {
+        $fixtures = $this->setupIntentRoundTripFixtures();
+
+        if ($fixtures === []) {
+            self::markTestSkipped('No setupIntentRoundTripFixtures() registered for this driver.');
+        }
+
+        foreach ($fixtures as $i => $fixture) {
+            $driver = $this->makeDriver();
+
+            self::assertInstanceOf(
+                SupportsSetupIntents::class,
+                $driver,
+                "setupIntentRoundTripFixtures()[{$i}] is registered but the driver does not implement SupportsSetupIntents.",
+            );
+
+            $response = $driver->createSetupIntent($fixture['context']);
+            $storedReference = $response->gatewayReference();
+
+            self::assertNotNull(
+                $storedReference,
+                "setupIntentRoundTripFixtures()[{$i}]: createSetupIntent() produced no seti_ reference to round-trip against.",
+            );
+
+            $payload = ($fixture['payload'])($storedReference);
+            $headers = $fixture['headers'] ?? [];
+            $headers = $headers instanceof \Closure ? $headers($payload) : $headers;
+            $event = $driver->parseWebhook($payload, $headers);
+
+            self::assertNotNull(
+                $event,
+                "setupIntentRoundTripFixtures()[{$i}]: parseWebhook() returned null for a setup_intent event built from the driver's OWN stored seti_ ({$storedReference}) — the save_card row would be permanently unmatched.",
+            );
+            self::assertSame(
+                $storedReference,
+                $event->gatewayReference,
+                "setupIntentRoundTripFixtures()[{$i}]: parseWebhook()'s gatewayReference ({$event->gatewayReference}) does not match the seti_ createSetupIntent() produced ({$storedReference}).",
+            );
+        }
+    }
+
+    /**
+     * v2.0.0 Wave 3 — OPTIONAL connect-webhook fixtures. A driver that implements
+     * Contracts\SupportsConnectedAccounts overrides this to prove
+     * parseConnectWebhook() lifts $connectedAccountId from the event's top-level
+     * 'account' field (the ONLY producer of a non-null connectedAccountId, which
+     * the connect ingress folds into the acct-prefixed dedupe key). Default []
+     * (the assertion below skips) so a driver WITHOUT the side-interface is
+     * unaffected. Same $payload/$headers shape as webhookFixtures(), plus the
+     * expectedAccount the parse must extract.
+     *
+     * @return list<array{
+     *     payload: string,
+     *     headers?: array<string, mixed>|\Closure(string $payload): array<string, mixed>,
+     *     expectedAccount: string,
+     * }>
+     */
+    protected function connectWebhookFixtures(): array
+    {
+        return [];
+    }
+
+    /**
+     * Assertion 8 (Wave 3) — the CONNECT connectedAccountId round-trip: for every
+     * fixture, parseConnectWebhook() must return a NormalizedEvent whose
+     * $connectedAccountId is the top-level 'account'. Guarded by instanceof
+     * SupportsConnectedAccounts so a subclass without the side-interface skips —
+     * consistent with the Wave-1/2 refund/setup-intent skips. Skipped for a driver
+     * that registers no fixtures.
+     */
+    final public function test_parse_connect_webhook_extracts_connected_account(): void
+    {
+        $fixtures = $this->connectWebhookFixtures();
+
+        if ($fixtures === []) {
+            self::markTestSkipped('No connectWebhookFixtures() registered for this driver.');
+        }
+
+        foreach ($fixtures as $i => $fixture) {
+            $driver = $this->makeDriver();
+
+            self::assertInstanceOf(
+                SupportsConnectedAccounts::class,
+                $driver,
+                "connectWebhookFixtures()[{$i}] is registered but the driver does not implement SupportsConnectedAccounts.",
+            );
+
+            $payload = $fixture['payload'];
+            $headers = $fixture['headers'] ?? [];
+            $headers = $headers instanceof \Closure ? $headers($payload) : $headers;
+
+            $event = $driver->parseConnectWebhook($payload, $headers);
+
+            self::assertNotNull(
+                $event,
+                "connectWebhookFixtures()[{$i}]: parseConnectWebhook() returned null for a connect event.",
+            );
+            self::assertSame(
+                $fixture['expectedAccount'],
+                $event->connectedAccountId,
+                "connectWebhookFixtures()[{$i}]: parseConnectWebhook() did not lift connectedAccountId from the event's top-level 'account'.",
+            );
+        }
+    }
+
+    /**
+     * v2.0.0 Wave 4.1 (Ruling A) — OPTIONAL one-shot scoping probe. A driver that
+     * implements Contracts\SupportsConnectedAccountScoping overrides this to return
+     * a closure that, given the driver, invokes ONE follow-up op (capture / void /
+     * refund / retrieve) and returns the connected-account scope that op OBSERVED
+     * (reading whatever the driver records). The kit calls it TWICE against the
+     * same driver instance to prove one-shot semantics: the first op (after
+     * forConnectedAccount() is armed) observes the scope; the second op — with no
+     * fresh scope — observes null (the scope was cleared). Default null → the
+     * assertion skips, so a driver WITHOUT the side-interface is unaffected.
+     *
+     * @return (\Closure(GatewayDriver): ?string)|null
+     */
+    protected function observeScopedOp(): ?\Closure
+    {
+        return null;
+    }
+
+    /**
+     * Assertion 9 (Wave 4.1, Ruling A) — the connected-account scope is ONE-SHOT:
+     * a scope armed via forConnectedAccount() is observed by the NEXT follow-up op
+     * and then CLEARED, so a cached/singleton driver never strands a prior charge's
+     * scope onto an unrelated op. Guarded by instanceof SupportsConnectedAccountScoping
+     * (consistent with the Wave-1/2/3 optional-surface skips). Skipped for a driver
+     * that registers no observeScopedOp().
+     */
+    final public function test_connected_account_scoping_is_one_shot(): void
+    {
+        $observe = $this->observeScopedOp();
+
+        if ($observe === null) {
+            self::markTestSkipped('No observeScopedOp() registered for this driver.');
+        }
+
+        $driver = $this->makeDriver();
+
+        self::assertInstanceOf(
+            SupportsConnectedAccountScoping::class,
+            $driver,
+            'observeScopedOp() is registered but the driver does not implement SupportsConnectedAccountScoping.',
+        );
+
+        // Scope armed → the NEXT op observes it.
+        $driver->forConnectedAccount('acct_conformance_scope');
+        self::assertSame(
+            'acct_conformance_scope',
+            $observe($driver),
+            'The scoped follow-up op did not observe the connected-account scope armed immediately before it.',
+        );
+
+        // One-shot: a SECOND op with no fresh scope observes null — the scope was
+        // consumed and cleared by the first op.
+        self::assertNull(
+            $observe($driver),
+            'The connected-account scope was not cleared after one op (one-shot semantics violated) — a cached driver would leak it onto an unrelated op.',
+        );
     }
 
     private function capabilityByName(string $name): Capability

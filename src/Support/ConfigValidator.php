@@ -7,6 +7,7 @@ namespace Gulf\Payments\Support;
 use Gulf\Payments\Contracts\DescribesParams;
 use Gulf\Payments\Contracts\GatewayDriver;
 use Gulf\Payments\Contracts\PaymentFlow;
+use Gulf\Payments\Enums\Capability;
 use Gulf\Payments\Exceptions\GatewayConfigurationException;
 use Gulf\Payments\Exceptions\UnsupportedCapability;
 use Gulf\Payments\GatewayManager;
@@ -58,7 +59,59 @@ final class ConfigValidator
                 throw GatewayConfigurationException::undefinedGateway($gatewayName);
             }
 
-            $this->validateCapabilities($flowName, $gatewayName, is_array($flow) ? $flow : []);
+            $flowArray = is_array($flow) ? $flow : [];
+            $this->validateCapabilities($flowName, $gatewayName, $flowArray);
+            $this->validateConnect($flowName, $gatewayName, $flowArray);
+        }
+    }
+
+    /**
+     * WAVE 4 (Connect charge models): when a flow is marked connect-capable (it
+     * carries a 'connect' block), assert the resolved driver supports the matching
+     * Capability (DirectCharge / DestinationCharge) — so a misconfigured
+     * marketplace flow fails ON DEPLOY, not on the first split charge. The check is
+     * pure capability METADATA: config carries no charge-model logic (the model is
+     * chosen at RUNTIME by the ->directTo()/->onBehalfOf() builder verb); the
+     * 'connect' block only declares which capability the flow will need.
+     *
+     * A 'connect' block with an explicit 'model' (direct|destination) checks just
+     * that capability; an unspecified/other model requires BOTH (the flow may use
+     * either verb at runtime). Driver unresolvable at boot (missing credentials/SDK)
+     * defers to first-resolve, exactly like validateCapabilities.
+     *
+     * @param  array<string, mixed>  $flow
+     */
+    private function validateConnect(string $flowName, string $gatewayName, array $flow): void
+    {
+        $connect = $flow['connect'] ?? null;
+
+        if (! is_array($connect)) {
+            return;
+        }
+
+        $driver = $this->resolveDriverQuietly($gatewayName);
+
+        if ($driver === null) {
+            $this->logger->debug('payments: skipping connect capability check; driver unresolvable at boot', [
+                'flow' => $flowName,
+                'gateway' => $gatewayName,
+            ]);
+
+            return;
+        }
+
+        $model = is_string($connect['model'] ?? null) ? $connect['model'] : null;
+
+        $required = match ($model) {
+            'direct' => [Capability::DirectCharge],
+            'destination' => [Capability::DestinationCharge],
+            default => [Capability::DirectCharge, Capability::DestinationCharge],
+        };
+
+        foreach ($required as $capability) {
+            if (! $driver->supports($capability)) {
+                throw UnsupportedCapability::for($gatewayName, $capability);
+            }
         }
     }
 

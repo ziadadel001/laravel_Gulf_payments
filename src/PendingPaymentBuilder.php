@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Gulf\Payments;
 
 use Carbon\CarbonImmutable;
+use Gulf\Payments\Data\ConnectContext;
 use Gulf\Payments\Data\Customer;
 use Gulf\Payments\Data\Money;
+use Gulf\Payments\Enums\ChargeModel;
 use Illuminate\Database\Eloquent\Model;
 
 /**
@@ -61,6 +63,16 @@ class PendingPaymentBuilder
      * the anchor payment persists.
      */
     private ?string $recurringPeriod = null;
+
+    /**
+     * WAVE 4 (Connect charge models): the per-charge ConnectContext assembled by
+     * ->directTo() / ->onBehalfOf() / ->transferGroup(). Zero gateway logic here —
+     * PaymentManager::executeBuilder threads it into the trailing-nullable
+     * FlowContext.$connect (and, for a DIRECT charge, acct-dimensions the
+     * idempotency key + persists payments.connected_account_id). Null → the
+     * byte-identical no-connect path.
+     */
+    private ?ConnectContext $connect = null;
 
     /**
      * WAVE 2 item B: line items stashed verbatim for the opt-in 'line_items'
@@ -249,6 +261,90 @@ class PendingPaymentBuilder
     public function via(string $gateway): static
     {
         $this->gatewayOverride = $gateway;
+
+        return $this;
+    }
+
+    // --- WAVE 4: Connect charge-model verbs ----------------------------------
+    //
+    // Each assembles a Data\ConnectContext and threads it (at build time) into the
+    // trailing-nullable FlowContext.$connect. NO new flow classes: a Connect charge
+    // is the SAME PaymentIntent lifecycle as pay_now / book_pay_later / pay_link,
+    // with different request params chosen at RUNTIME by the verb (config carries no
+    // logic). The charge model is gated at boot by ConfigValidator when a flow is
+    // marked connect-capable.
+
+    /**
+     * DIRECT charge: the PaymentIntent lives ON the connected account (the seller
+     * is merchant-of-record). Emits application_fee_amount + the Stripe-Account
+     * header, and persists payments.connected_account_id so capture/void/refund/
+     * retrieve follow-ups replay that header.
+     */
+    public function directTo(string $accountReference, Money $fee): static
+    {
+        $this->connect = new ConnectContext(
+            accountId: $accountReference,
+            model: ChargeModel::Direct,
+            applicationFee: $fee,
+            transferGroup: $this->connect?->transferGroup,
+        );
+
+        return $this;
+    }
+
+    /**
+     * DESTINATION charge: the PaymentIntent lives on the PLATFORM (platform is
+     * merchant-of-record) and funds settle to the connected account. Emits
+     * transfer_data[destination] (+ optional transfer amount) + on_behalf_of +
+     * application_fee_amount, and sends NO Stripe-Account header — so
+     * connected_account_id is NOT persisted (no header replay is ever needed).
+     */
+    public function onBehalfOf(string $accountReference, Money $transferTo, ?Money $fee = null): static
+    {
+        $this->connect = new ConnectContext(
+            accountId: $accountReference,
+            model: ChargeModel::Destination,
+            applicationFee: $fee,
+            onBehalfOf: $accountReference,
+            transferAmount: $transferTo,
+            transferGroup: $this->connect?->transferGroup,
+        );
+
+        return $this;
+    }
+
+    /**
+     * Tag a charge with a transfer_group (for separate charges + transfers). On its
+     * own this is the SEPARATE model — a NORMAL platform charge tagged with the
+     * group (creating the transfer is a Wave-5 manager op). Combined with
+     * ->directTo()/->onBehalfOf() it merely stamps the group onto that model.
+     */
+    public function transferGroup(string $group): static
+    {
+        $existing = $this->connect;
+
+        // Standalone (no ->directTo()/->onBehalfOf() yet): the SEPARATE model — a
+        // normal platform charge with no account at charge time (the transfer op is
+        // Wave 5), so accountId is empty.
+        if ($existing === null) {
+            $this->connect = new ConnectContext(
+                accountId: '',
+                model: ChargeModel::SeparateTransfer,
+                transferGroup: $group,
+            );
+
+            return $this;
+        }
+
+        // Combined with a prior verb: stamp the group onto that existing model.
+        $this->connect = new ConnectContext(
+            accountId: $existing->accountId,
+            model: $existing->model,
+            applicationFee: $existing->applicationFee,
+            onBehalfOf: $existing->onBehalfOf,
+            transferAmount: $existing->transferAmount,
+            transferGroup: $group,
+        );
 
         return $this;
     }
@@ -468,6 +564,15 @@ class PendingPaymentBuilder
     public function recurringPeriod(): ?string
     {
         return $this->recurringPeriod;
+    }
+
+    /**
+     * The per-charge ConnectContext set by ->directTo()/->onBehalfOf()/
+     * ->transferGroup(), or null on the byte-identical no-connect path.
+     */
+    public function connectContext(): ?ConnectContext
+    {
+        return $this->connect;
     }
 
     /**

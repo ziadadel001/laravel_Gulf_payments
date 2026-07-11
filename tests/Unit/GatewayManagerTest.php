@@ -103,6 +103,39 @@ it('still forwards an app key when idempotency is disabled', function (): void {
     expect($this->manager->effectiveIdempotencyKey('order-42', 'tenant-7'))->toBe('8:tenant-7:order-42');
 });
 
+it('is byte-identical to the pre-Wave-4 key when no connected account is given', function (): void {
+    // The trailing $connectedAccountId defaults null; the no-connect call must
+    // reproduce the exact tenant-namespaced key from before Wave 4.
+    expect($this->manager->effectiveIdempotencyKey('order-42', 'tenant-7'))
+        ->toBe('8:tenant-7:order-42')
+        ->and($this->manager->effectiveIdempotencyKey('order-42', 'tenant-7', null))
+        ->toBe('8:tenant-7:order-42')
+        ->and($this->manager->effectiveIdempotencyKey('order-42', 'tenant-7', null))
+        ->toBe($this->manager->effectiveIdempotencyKey('order-42', 'tenant-7'));
+});
+
+it('appends a length-prefixed acct segment after the tenant segment for a connected account', function (): void {
+    // "acct_123" is 8 chars -> "|a8:acct_123" appended after "8:tenant-7:order-42".
+    expect($this->manager->effectiveIdempotencyKey('order-42', 'tenant-7', 'acct_123'))
+        ->toBe('8:tenant-7:order-42|a8:acct_123');
+});
+
+it('appends the acct segment even without a tenant in scope', function (): void {
+    expect($this->manager->effectiveIdempotencyKey('order-42', null, 'acct_123'))
+        ->toBe('order-42|a8:acct_123');
+});
+
+it('produces a deterministic, per-account-distinct key for connected charges', function (): void {
+    $a = $this->manager->effectiveIdempotencyKey('order-42', 'tenant-7', 'acct_123');
+    $again = $this->manager->effectiveIdempotencyKey('order-42', 'tenant-7', 'acct_123');
+    $other = $this->manager->effectiveIdempotencyKey('order-42', 'tenant-7', 'acct_999');
+    $none = $this->manager->effectiveIdempotencyKey('order-42', 'tenant-7');
+
+    expect($a)->toBe($again)          // deterministic
+        ->and($a)->not->toBe($other)  // distinct per account
+        ->and($a)->not->toBe($none);  // distinct from the no-connect key
+});
+
 it('registers and resolves flow strategy classes via the seam', function (): void {
     $this->manager->registerFlow('echo_flow', EchoFlow::class);
 

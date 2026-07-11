@@ -6,6 +6,7 @@ namespace Gulf\Payments\Jobs;
 
 use Gulf\Payments\Contracts\Metrics;
 use Gulf\Payments\Contracts\PaymentRecord;
+use Gulf\Payments\Contracts\SupportsConnectedAccountScoping;
 use Gulf\Payments\Data\GatewayResponse;
 use Gulf\Payments\Data\NormalizedEvent;
 use Gulf\Payments\Enums\PaymentStatus;
@@ -100,6 +101,16 @@ final class ReconcilePendingPayments implements ShouldQueue
 
                 try {
                     $driver = $gateways->gateway($payment->gateway());
+
+                    // WAVE 4.1 (Ruling A): scope the poll to a DIRECT-charge row's
+                    // connected account so retrieve() replays the Stripe-Account
+                    // header (the pi_ lives ON the connected account). Armed
+                    // unconditionally (null on non-direct rows) so a cached driver
+                    // never leaks a prior row's scope onto this one.
+                    if ($driver instanceof SupportsConnectedAccountScoping) {
+                        $driver->forConnectedAccount($payment->connectedAccountId());
+                    }
+
                     $response = $driver->retrieve($reference);
 
                     $status = $response->status();

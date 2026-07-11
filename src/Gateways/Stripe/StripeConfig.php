@@ -21,6 +21,12 @@ final readonly class StripeConfig
         public string $apiVersion,
         public int $timeout,
         public int $webhookTolerance = 300,
+        // v2.0.0 Wave 3 (Connect): the SEPARATE signing secret for the connect
+        // webhook stream (config('payments.gateways.stripe.connect.webhook_secret')).
+        // Trailing + default null so every existing positional construction keeps
+        // compiling. NEVER the main webhookSecret — parseConnectWebhook verifies
+        // against THIS secret; a null value means the /connect route never registers.
+        public ?string $connectWebhookSecret = null,
     ) {}
 
     /**
@@ -29,6 +35,9 @@ final readonly class StripeConfig
     public static function fromArray(array $config): self
     {
         $apiVersion = $config['api_version'] ?? null;
+
+        $connect = $config['connect'] ?? null;
+        $connectWebhookSecret = is_array($connect) ? ($connect['webhook_secret'] ?? null) : null;
 
         return new self(
             secret: (string) ($config['secret'] ?? ''),
@@ -39,6 +48,7 @@ final readonly class StripeConfig
                 : StripeGateway::API_VERSION,
             timeout: (int) ($config['timeout'] ?? 30),
             webhookTolerance: (int) ($config['tolerance'] ?? 300),
+            connectWebhookSecret: self::nullableString($connectWebhookSecret),
         );
     }
 

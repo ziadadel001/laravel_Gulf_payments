@@ -5,6 +5,272 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] — Unreleased
+
+v2.0.0 completes the Stripe surface in additive waves on the frozen v1 core.
+**Wave 1 — Refunds complete. Wave 2 — Customers + vault writeback + `save_card` complete.
+Wave 3 — Connect accounts + ingress complete. Wave 4 — Connect charge models complete.**
+
+### Added — Wave 4 (Connect charge models)
+
+- **Three charge-model builder verbs** on the fluent `PendingPaymentBuilder`, composing
+  onto the existing flows (`pay_now` / `book_pay_later` / `pay_link`) with **no new flow
+  classes** and **no new driver interface method**:
+  - **`->directTo($acct, Money $fee)`** — a **direct** charge: the `PaymentIntent` is
+    created **ON** the connected account (`application_fee_amount` + the `Stripe-Account`
+    header; the seller is merchant-of-record).
+  - **`->onBehalfOf($acct, Money $transferTo, ?Money $fee = null)`** — a **destination**
+    charge: the `pi_` lives on the **platform** (`transfer_data[destination]` (+ optional
+    `amount`) + `on_behalf_of` + `application_fee_amount`); **no header**.
+  - **`->transferGroup($group)`** — tags a normal platform charge with a `transfer_group`
+    for **separate charges + transfers** (the transfer op itself is Wave 5).
+- **`Data\ConnectContext`** (final readonly) threaded via a **trailing-nullable
+  `FlowContext.$connect`** into the **FROZEN** `createIntent()` / `authorize()` primitives:
+  the connect params ride **only** inside the `$ctx->connect !== null` branch, so the
+  **no-connect path is byte-identical** (params + idempotency key). **`Enums\ChargeModel`**
+  `{Direct, Destination, SeparateTransfer}`.
+- **`Enums\Capability` appends `DirectCharge` + `DestinationCharge`** (boot-time metadata
+  gates; append-only).
+- **`payments.connected_account_id` core column** — a `Schema::hasColumn`-**guarded**
+  add-column migration **inside** the `connected_accounts` module (settle_attempts
+  precedent; never touches the frozen base migration, inert until published). A **direct**
+  charge persists the `acct_` it was created against so capture / void / refund / retrieve /
+  reconcile replay the `Stripe-Account` header; **destination/separate** charges leave it
+  `null` (the `pi_` is on the platform). `Contracts\PaymentRecord::connectedAccountId(): ?string`
+  (hasColumn-guarded accessor).
+- **`GatewayManager::effectiveIdempotencyKey` trailing-nullable `?string $connectedAccountId`**
+  — a **length-prefixed** acct segment appended **after** the tenant segment
+  (`…|a<len>:<acct>`) for **direct** charges, so two sellers' same-tenant, same-underlying-key
+  charges never share a global `idempotency_key`. The no-connect call is byte-identical.
+  The `Stripe-Account` header **always rides the platform API key** (a header, never a
+  swapped secret).
+- **Direct-charge refund on Connect** rides the enriched `Payments::refunds()` surface,
+  which reads the persisted `connected_account_id` and sends the refund **with** the
+  `Stripe-Account` header. The frozen `refund()` primitive's **no-connect path stays
+  byte-identical**; on a direct-charge follow-up it now replays the header via the Wave-4.1
+  one-shot scope (below).
+- **Boot-time connect capability check** — `ConfigValidator` fails **on deploy** when a
+  flow carries a `connect` block but the resolved driver disclaims the matching
+  `Capability` (`DirectCharge` / `DestinationCharge`). Config carries no charge-model logic.
+- **Direct-charge webhook scoping (§5.4 preserved).** A direct-charge `payment_intent.*` /
+  `charge.*` event on the `/connect` route flows through the **unchanged**
+  `findByReference(pi_)` pipeline (`pi_` is globally unique); the matched row's
+  `connected_account_id` supplies the header for follow-ups. No transitioner change.
+- **Wave-3 followups folded in:** `parseConnect()` now **200-ignores** noise `account.*`
+  subtypes (only `account.updated` / `account.application.deauthorized` are normalized);
+  `Contracts\SupportsConnectedAccounts::parseConnectWebhook` docblock corrected (verification
+  failure **throws** `WebhookSignatureException`, null only for irrelevant events); docs note
+  that `listAccounts()` includes deauthorized rows (use `->active()`) and that concurrent
+  distinct deliveries serialize on the `lockForUpdate` before-snapshot.
+- **Test kit:** `Testing\FakeGatewayDriver` honors `FlowContext.$connect` (records the
+  threaded `ConnectContext` + echoes the connect params/header into `raw`).
+- **Docs:** [`docs/connect/choosing-a-charge-model.md`](docs/connect/choosing-a-charge-model.md).
+
+### Added — Wave 4.1 (Connect direct-charge follow-up header replay)
+
+- **`Contracts\SupportsConnectedAccountScoping`** — a NEW OPTIONAL driver side-interface
+  (`instanceof`-gated exactly like `SupportsRefundManagement` / `SupportsConnectedAccounts`;
+  the **frozen `GatewayDriver` contract stays byte-identical**). Its single
+  `forConnectedAccount(?string $connectedAccountId): void` arms a **ONE-SHOT, transient**
+  connected-account scope the **next** `capture` / `void` / `refund` / `retrieve` **consumes
+  then clears** — so a DIRECT-charge follow-up replays the `Stripe-Account` header (on the
+  **platform** api key) to reach the `pi_` that lives ON the connected account. This makes the
+  Wave-4 "capture / void / refund / retrieve / reconcile replay the header" claim **live** (a
+  direct-charge `book_pay_later` HOLD is now capturable/voidable, a direct row reconciles, and
+  SCA status polling resolves — none of which worked pre-4.1).
+  - `StripeGateway` implements it: the acct rides as the header AND the deterministic
+    `cap:` / `void:` / `refund:` idempotency keys gain an acct dimension **only when scoped**;
+    the **no-connect keys stay byte-identical**. The scope resets in a `finally`, so an
+    exception can never strand stale scope.
+  - `PaymentManager::operateOn` (capture/void/refund) and the two `retrieve()` call sites —
+    `Jobs\ReconcilePendingPayments` and `Http\Controllers\PaymentStatusController` — arm the
+    scope **unconditionally (including `null`)** from the row's `connectedAccountId()` before
+    the op, so a cached/singleton driver can never leak a prior charge's scope.
+  - `Testing\FakeGatewayDriver` implements it (records the consumed scope); the published
+    `Testing\DriverConformanceTest` gains a guarded **one-shot-semantics** assertion.
+- **Runtime connect capability guard** — `PaymentManager` now also checks the matching
+  `Capability` (`Direct → DirectCharge`, `Destination → DestinationCharge`) at **charge
+  execution** (not just the boot-time `ConfigValidator`), closing the console/queue-boot and
+  runtime-verb bypasses. `SeparateTransfer` needs no new capability in Wave 4 (tag-only).
+- **NIT:** `transfer_group` is **no longer forwarded on a DIRECT charge** (the `pi_` is on the
+  connected account; the platform never creates a transfer to group there) — it is kept only
+  on the platform-side (`Destination` / `SeparateTransfer`) branches.
+
+### Added — Wave 3 (Connect connected accounts + ingress)
+
+- **`Payments::connect()` sub-manager** — a first-class Stripe Connect **account**
+  surface: `createAccount`/`retrieveAccount`/`updateAccount`/`deleteAccount`/
+  `rejectAccount`/`listAccounts`, `onboardingLink`/`loginLink` (single-use, short-lived,
+  **never persisted**), and `syncAccount`. `listAccounts` is **local-first** (a
+  `Collection`) when the module is on; account ops return `Data\ConnectedAccount`.
+  `rejectAccount` **validates the reason at the manager layer** against
+  `{fraud, terms_of_service, other}`. **Platform-key** in this wave (no `Stripe-Account`
+  header — account CRUD is platform-scoped).
+- **`Contracts\SupportsConnectedAccounts`** OPTIONAL driver side-interface
+  (`instanceof`-gated like `SupportsRefundManagement` / `ManagesCustomers`;
+  `Capability::ConnectedAccounts`). DTOs `Data\{ConnectAccountRequest,ConnectAccountUpdate,
+  ConnectAccountQuery,AccountLinkRequest,AccountLink,ConnectedAccount}` and enums
+  `Enums\{AccountType,AccountLinkType}`.
+- **`Services\ConnectedAccountSync`** sole-writer of `payment_connected_accounts`
+  (RefundSync atomic-upsert idiom), converging the API and webhook paths idempotently.
+  After-commit events: `ConnectedAccountCreated/Updated/Restricted/Deauthorized` and
+  **`ConnectedAccountReady` — fires EXACTLY ONCE** on the `charges_enabled && payouts_enabled`
+  `false→true` flip (derived from a before/after compare inside the upsert; **no marker
+  column**; redelivery-safe).
+- **The `/connect` webhook ingress** — `POST {prefix}/{gateway}/connect`, verified against
+  the **SEPARATE** `gateways.stripe.connect.webhook_secret` via
+  `driver->parseConnectWebhook()`, then **reusing `ingest()` verbatim** (the full SPEC §5.4
+  pipeline). `account.updated` / `account.application.deauthorized` are a claim-first
+  **side branch** to `ConnectedAccountSync` (never `findByReference`, never the transitioner).
+  The route registers **only when the connect secret is non-empty** (no dead route).
+- **Acct-prefixed dedupe (ZERO core migration).** The stored `event_id` is composed as
+  `"$acct:$evt"` for a connect-stream event and the raw `$evt` for platform events
+  (byte-identical), so the same `evt_` id under two connected accounts never collides while
+  the `(gateway, event_id)` unique still holds.
+- **`Concerns\HasConnectedAccount`** owner trait (`asConnectedAccount` /
+  `createConnectedAccount` / `connectedAccountReference`) — returns `null` when the module is off.
+- **`Models\PaymentConnectedAccount`** (`connected_accounts` module; `payments:install
+  --with=connected_accounts`). Per the Wave-2 R1 lesson: **no** `SoftDeletes` / global read
+  scope — `deauthorized_at` is a plain nullable column read via per-query `hasColumn`-guarded
+  accessors, so a partial table degrades rather than fatals.
+- **`payments:backfill-connected-accounts`** (retro-upsert from retained `account.*` payloads;
+  mirrors `payments:backfill-refunds`) and the **`connect_webhook_secret`** `payments:doctor`
+  rule (warns when the module is on but the connect secret is empty).
+- **`NormalizedEvent` trailing-nullable growth** — `?string $connectedAccountId = null`
+  (a ratified frozen-signature ADDENDUM; every existing construction is behaviour-identical).
+- **Test kit:** `Testing\FakeGatewayDriver` implements `SupportsConnectedAccounts` +
+  `parseConnectWebhook`; `Testing\DriverConformanceTest` gains a `ConnectedAccounts`
+  capability-honesty probe and a `parseConnectWebhook` round-trip assertion (`connectedAccountId`
+  lifted from the top-level `account`).
+- **Config (additive):** `gateways.stripe.connect.webhook_secret`
+  (`STRIPE_CONNECT_WEBHOOK_SECRET`, default null) + `schema.connected_accounts`
+  (`PAYMENTS_SCHEMA_CONNECTED_ACCOUNTS`, default false).
+- **Not in this wave** (deferred): the `payments.connected_account_id` core column and
+  charge-model routing (`->directTo()`/`->onBehalfOf()`/`->transferGroup()`) are Wave 4;
+  transfers / payouts / application-fee refunds are Wave 5.
+
+### Added — Wave 2 (Customers, vault writeback, `save_card`)
+
+- **`Payments::customers()` sub-manager** — a first-class customer surface + a
+  payment-method vault: `create`/`retrieve`/`update`/`delete`/`all`/`search`/
+  `forOwner`/`createOrGet`/`attach`/`detach`/`paymentMethods`/`setDefault`/`saveCard`.
+  Every list/search/methods op returns an `Illuminate\Support\Collection` (never the
+  driver array shape). Opt-in via the `customers` / `vault` schema modules;
+  **platform-only** in v2.0.0 (a connected-account context is rejected — deferred to v2.1).
+- **`Contracts\ManagesCustomers` + `Contracts\SupportsSetupIntents`** optional driver
+  side-interfaces (instanceof-gated like `SupportsRefundManagement`); DTOs
+  `Data\{CustomerProfile,CustomerResult,PaymentMethodResult,Address,CustomerContext}`;
+  `Capability::ManageCustomers` + `Capability::SetupIntent`.
+- **`save_card` flow (`Flows\SaveCardFlow`)** — SetupIntent-based card tokenization
+  with **zero money movement**: a `$0`, `flow='save_card'`, `seti_`-keyed row that
+  traverses only pre-existing state-machine edges (NOT a MAJOR flag). Fires the
+  distinct **`Events\CardSaved`** (not `PaymentSucceeded`) on success.
+- **Vault card-detail writeback — closes the 1.0 `vault` caveat #2.** `Services\VaultSync`
+  populates `brand`/`last4`/`exp_month`/`exp_year`/`fingerprint`/`type` from a
+  `PaymentMethodResult` across the attach op, the `payment_method.*` webhook, and the
+  enriched save path; `is_default` is one-per-customer (clear-others-then-set).
+- **`Services\CustomerSync` / `Services\VaultSync`** sole-writers of `payment_customers`
+  / `payment_methods` (RefundSync atomic-upsert idiom), converging the API and webhook
+  paths idempotently. Events: `CustomerCreated/Updated/Deleted`,
+  `PaymentMethodAttached/Detached/Updated`, `CardSaved` — all after-commit.
+- **`Concerns\HasGatewayCustomer`** owner trait (`asGatewayCustomer` /
+  `createOrGetGatewayCustomer` / `gatewayCustomerId`), race-safe via
+  `createOrGet`'s gateway-segmented idempotency key + an owner-unique index.
+- **`customer.*` / `payment_method.*` webhook side branch** (payout-class precedent):
+  claim-first dedupe, routes to `CustomerSync`/`VaultSync`, never touches the
+  transitioner. `setup_intent.*` is **mainline** (`findByReference(seti_)`).
+- **`add_customer_management_columns` migration** — additive `name`, `phone`,
+  `default_payment_method`, `softDeletes`, and a `unique(gateway, owner_type,
+  owner_id, tenant_id)` createOrGet race guard; every read `Schema::hasColumn`-guarded.
+  `payment_methods` ships **zero DDL** (columns already existed in v1).
+- **`isPaid()` / `totalPaid()` exclude `flow='save_card'` rows** — a $0 save-card row
+  never reads as paid (additive-safe; v1 installs have no such rows).
+- **`confirm.js` `data-mode="setup"` branch** — confirms a `seti_` secret with
+  `stripe.confirmCardSetup` (a distinct `payments:requires-setup` event), not
+  `confirmCardPayment`.
+- Docs: `docs/customers.md`, `docs/save-card.md`; known-limitations caveat #2 marked closed.
+- **Opt-in `config('payments.customers.auto_resolve')`** (default `false`) — when on, a
+  flow builder whose `->for($owner)` subject uses `Concerns\HasGatewayCustomer` and
+  already has a gateway customer has that `cus_` threaded into the charge
+  (`FlowContext->customer` + the ledger row's `customer_reference`) when no explicit
+  `->customer()` was set. Default-false is byte-identical to before.
+
+### Fixed — Wave 2 audit follow-ups
+
+- **`PaymentCustomer` soft-delete no longer fatals an un-ALTERed table.** The read
+  filter is now applied by a **column-guarded per-query scope** (`Support\ColumnGuardedSoftDeletingScope`)
+  instead of the unconditional `SoftDeletingScope`, so a v1 `payment_customers` table
+  without the Wave-2 `deleted_at` column **degrades** (unfiltered read) rather than
+  fataling every read; a migrated table still hides trashed rows.
+- **`setup_intent.created` is now ignored** (maps to `null` → 200-ignored, like
+  `payment_intent.created`) so it can no longer bump a `save_card` row `Created →
+  Processing` and strand a later `setup_intent.requires_action`.
+- **`VaultSync::setDefault`** no longer clears `is_default` across unrelated
+  customer-less (orphan) vault rows when the target row's `payment_customer_id` is null.
+- **`isPaymentPending()`** now evaluates the latest **non-`save_card`** row (mirroring
+  `isPaid()`), so a non-terminal $0 save-card row no longer reads as a pending payment.
+- **`customers()->create($profile, $owner)`** pre-checks an existing owner mirror and
+  throws `Exceptions\CustomerException` **before** the gateway call, so a duplicate
+  create can no longer orphan a second `cus_`.
+- **`Concerns\HasGatewayCustomer`** reads degrade to `null` when the customers module
+  is off (no missing-table error).
+
+### ⚠️ BREAKING
+
+- **State-machine refund-reversal edges.** `PaymentStatus::Refunded` is no longer
+  strictly terminal: three edges are added — `partially_refunded → succeeded`,
+  `refunded → partially_refunded`, `refunded → succeeded`. They are traversed
+  **only** by the refund reversal recompute (when a refund fails or is canceled
+  and the `refunds` module is on), never by a driver-mapped status. Code that
+  asserted `PaymentStatus::Refunded->isTerminal()` or relied on `refunded` having
+  no outgoing transitions must update. All other v1 behavior is unchanged; installs
+  that never fail/cancel a refund see no difference.
+
+### Added — Wave 1 (Refunds)
+
+- **`Payments::refunds()` sub-manager** — the complete refund lifecycle behind a
+  fluent `RefundBuilder`: `of($uuid)->amount()/fullAmount()/reason()/byCharge()/
+  refundApplicationFee()/reverseTransfer()/onConnectedAccount()/metadata()/
+  idempotencyKey()/execute()`, plus `list($uuid)`, `retrieve($re)`, `cancel($re)`.
+- **Row-first `uuid7` idempotency** — a `payment_refunds` row is persisted before
+  the gateway call; a retry reuses the key, a second intended refund mints a new
+  one. Closes the v1 same-amount-partial limitation for this surface (the legacy
+  `Payments::refund()` primitive keeps its documented deterministic-key behavior).
+- **`Contracts\SupportsRefundManagement`** optional side-interface
+  (`createRefund`/`retrieveRefund`/`cancelRefund`/`listRefunds`), instanceof-gated
+  like `SupportsReturnConfirmation`; DTOs `Data\{RefundRequest,RefundDetail,
+  RefundQuery}`; enums `Enums\{RefundReason,RefundStatus}` (with
+  `countsAgainstCharge()`); `Capability::RefundManagement` + `Capability::CancelRefund`.
+- **`list()` always returns `Collection<Data\RefundDetail>`** — local-first from
+  `payment_refunds` when the module is on (zero gateway calls), from the gateway's
+  `listRefunds()` when off.
+- **Tightened `cancel()`** — only a `requires_action` refund is cancelable; any
+  other status raises `Exceptions\RefundException` rather than forwarding a call
+  the gateway would reject.
+- **`payment_refunds` additive migration** — nullable `idempotency_key` (unique),
+  `charge_reference`, `failure_reason`, `canceled_at`, `application_fee_refund`
+  (`fr_`), `transfer_reversal` (`trr_`), `connected_account_id` (dormant until the
+  Connect edge); `gateway_reference` relaxed to nullable for the row-first pending
+  row. Identity `(gateway, gateway_reference)` unchanged; every read
+  `Schema::hasColumn`-guarded.
+- **Refund-lifecycle webhooks** — `refund.created` / `refund.updated` /
+  `refund.failed` **plus `charge.refund.updated`** consumed via a claimed-slot
+  side branch to `Services\RefundSync::syncLifecycle` (never the transitioner;
+  still HTTP 200). `charge.refund.updated` **moved off the main transitioner
+  ledger path onto this side branch** this wave; `charge.refunded` remains the
+  sole ledger-**up** authority.
+- **Events** `RefundSucceeded`, `RefundFailed`, `RefundCanceled` (after-commit);
+  `RefundCreated` unchanged; no generic `RefundUpdated`.
+- **Docs** — `docs/refunds.md`, a rewritten README refunds section, and the
+  known-limitations same-amount entry rescoped to the legacy primitive.
+
+### Degrade path
+
+- `Payments::refunds()->…->execute()` transparently falls back to the frozen
+  `Payments::refund()` primitive when the driver lacks `SupportsRefundManagement`.
+  `Data\RefundResult` and the legacy `refund()` / `StripeGateway::refund()` are
+  byte-identical.
+
 ## [1.0.0] — Unreleased
 
 The first stable release: a complete configuration-driven, multi-gateway
