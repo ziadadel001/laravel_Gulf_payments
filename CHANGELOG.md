@@ -5,7 +5,65 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] — Unreleased
+## [2.1.0] — 2026-07-11
+
+Completeness + **zero-code Stripe DX**. A Fable-led discovery → triage → build → judge-QA loop
+closed two acceptance bars: **(1) 100% complete** — zero open correctness/money-safety defects,
+complete opt-in schemas, docs match code; **(2) zero-code Stripe** — every flow and every option
+reachable with only config + facade calls (no application code). All changes are additive /
+opt-in; the frozen `GatewayDriver` contract and the Stripe primitives are **byte-identical** to
+v2.0.0. Six adversarial integrator scenarios pass; the gate is **701 passed / 5 intentional skips
+/ 0 failed**, Larastan L8 clean, Pint clean.
+
+### Added — zero-code DX
+
+- **`gateway_options` passthrough** — the long-tail Stripe escape hatch is now reachable without
+  a custom flow strategy. Per-flow config `params.gateway_options` (array) **and**
+  `PendingPaymentBuilder::withGatewayOptions([...])` (builder wins on conflict) merge into the
+  PaymentIntent / Checkout payload. Base money fields (`amount`, `metadata`, …) are never
+  overridable — a bounded escape hatch, not an option-by-option DSL. Whitelisted in
+  `UnknownFlowParamKeysRule`.
+- **Opt-in browser checkout kit** — `php artisan payments:install --gateway=stripe --stubs`
+  publishes a checkout controller + route stub (**server-authoritative amount**; never an
+  always-on charge route) plus a `stripe-confirm.js` 3DS adapter binding
+  `confirmCardPayment` / `confirmCardSetup` to the confirm-kit events.
+- **Installer surfaces `STRIPE_CONNECT_WEBHOOK_SECRET`** and the `/connect` endpoint when the
+  `connected_accounts` module is installed.
+- **`config('payments.disputes.evidence_reminder_hours')`** (default `24`) — the last hardcoded
+  lifecycle window is now config-driven.
+- **`hold_for` flow param is now live** — `book_pay_later` / the bookings preset derive
+  `expires_at` from the configured `hold_for` interval, so **auto-void works config-only**
+  (`->expiresIn()` still overrides).
+- A canonical **"Zero-code Stripe in 5 minutes"** guide.
+
+### Fixed — correctness & money-safety
+
+- **Deterministic idempotency keys** on the four Connect money-movement primitives
+  (`createTransfer` / `reverseTransfer` / `createPayout` / `refundApplicationFee`), mirroring the
+  `cap:` / `void:` / `refund:` precedent — a transport-level retry no longer double-moves money.
+- **Refund-cancel ledger race** — `RefundManager::cancel()` recomputes the reversal gate from the
+  **fresh persisted refund status under a row lock**, so a cancel racing a
+  `refund.updated(canceled)` webhook decrements `amount_refunded` exactly once (no corruption of
+  an unrelated refund). Plus a forward-ledger replay guard keyed off the row-first
+  `idempotency_key`.
+- **`payment_disputes` gains `reason` + `raw`** (guarded additive migration) — the chargeback
+  reason is now storable/recoverable, and the lossless-`raw` backstop is restored.
+- **`transfers` module publish tag restored** — the `vendor:publish` loop is driven from
+  `SchemaFeatures::MODULE_TABLES` (single source of truth), fixing the missing
+  `payments-transfers-migrations` tag.
+- **`sca` flow param wired** to `payment_method_options.card.request_three_d_secure` (was
+  declared but inert).
+- **Real `StripeWebhookParser` / `StripeStatusMapper` coverage** for `transfer.*` / `customer.*` /
+  `payment_method.*` events + a money-movement conformance hook — a parser regression can no
+  longer silently `200`-ignore those webhooks against a green suite.
+
+### Docs
+
+- README truth pass: the "Deferred" roadmap no longer lists shipped vault/marketplace features;
+  the events reference lists every shipped v2 event; the module count is corrected to **12**;
+  stale preset comments removed.
+
+## [2.0.0] — 2026-07-11
 
 v2.0.0 completes the Stripe surface in additive waves on the frozen v1 core.
 **Wave 1 — Refunds complete. Wave 2 — Customers + vault writeback + `save_card` complete.
