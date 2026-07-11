@@ -14,6 +14,7 @@ use Gulf\Payments\Data\RefundDetail;
 use Gulf\Payments\Data\RefundQuery;
 use Gulf\Payments\Data\RefundRequest;
 use Gulf\Payments\Enums\Capability;
+use Gulf\Payments\Enums\ChargeModel;
 use Gulf\Payments\Enums\FlowResultType;
 use Gulf\Payments\Enums\PaymentStatus;
 use Gulf\Payments\Enums\RefundReason;
@@ -122,7 +123,9 @@ final class RefundManager
             }
         }
 
-        $accountId = $builder->connectedAccountValue() ?? $this->connectedAccountIdFor($record);
+        // THE refund-on-connect matrix (Wave 5, Edge 2c — ONE AUTHORITY): resolve the
+        // charge model ONCE and derive EXACTLY the ratified connect params from it.
+        [, $accountId, $refundApplicationFee, $reverseTransfer] = $this->resolveRefundOnConnect($record, $builder);
         [$paymentIntentReference, $chargeReference] = $this->resolveReferences($record, $builder->chargeReferenceValue(), $uuid);
         $amount = $builder->amountValue(); // null = full remaining
 
@@ -135,8 +138,8 @@ final class RefundManager
             amount: $amount,
             reason: $builder->reasonValue(),
             idempotencyKey: (string) ($effectiveKey ?? ''),
-            refundApplicationFee: $builder->refundApplicationFeeValue(),
-            reverseTransfer: $builder->reverseTransferValue(),
+            refundApplicationFee: $refundApplicationFee,
+            reverseTransfer: $reverseTransfer,
             accountId: $accountId,
             metadata: $builder->metadataValue(),
         );
@@ -569,6 +572,64 @@ final class RefundManager
         }
 
         return null;
+    }
+
+    /**
+     * THE refund-on-connect matrix (v2.0.0 Wave 5, Edge 2c — the cross-edge finale;
+     * ONE AUTHORITY). Deterministically resolves the Stripe Connect charge model of
+     * this refund and derives EXACTLY the ratified gateway params from it, wiring the
+     * Wave-1 dormant RefundRequest flags (refundApplicationFee / reverseTransfer /
+     * accountId) LIVE against Edge 2's persisted connected_account_id context:
+     *
+     *  - DIRECT (pi_/ch_ ON the connected account) — resolved when the builder pins
+     *    an ->onConnectedAccount() acct OR the persisted payments.connected_account_id
+     *    is set. Emits opts['stripe_account']=acct_ + refund_application_fee (DEFAULT
+     *    true), and NEVER reverse_transfer (no transfer exists on a direct charge).
+     *  - DESTINATION (pi_ on the PLATFORM, transfer_data[destination]) — resolved when
+     *    the caller flags ->reverseTransfer(). Emits reverse_transfer=true +
+     *    refund_application_fee (DEFAULT true) on the PLATFORM (NO Stripe-Account
+     *    header) — claws back the transfer AND the fee together.
+     *  - SEPARATE charges+transfers / plain PLATFORM charge — neither signal present.
+     *    A plain platform refund (no header, no reverse_transfer). Clawing back a
+     *    separate transfer is EXPLICITLY Payments::connect()->reverseTransfer(), NEVER
+     *    a refund param; refund_application_fee DEFAULTS false here.
+     *
+     * TRI-STATE refund_application_fee (R-REFUND-SEMANTIC): the "DEFAULT" above applies
+     * ONLY when the builder leaves ->refundApplicationFee() UNSET (null). An EXPLICIT
+     * ->refundApplicationFee(false) is RESPECTED on EVERY row — keeping the platform
+     * fee on a customer-fault direct/destination refund is a legitimate policy (and
+     * Stripe's own API default is false), so the matrix never silently overrides it.
+     *
+     * DIRECT wins over DESTINATION when both signals are present (a direct-charge acct
+     * has no platform transfer to reverse). The resolved acct also stamps the refund
+     * row's connected_account_id so retrieve()/cancel() replay the same header.
+     *
+     * @return array{0: ?ChargeModel, 1: ?string, 2: bool, 3: bool}
+     */
+    private function resolveRefundOnConnect(PaymentRecord $record, RefundBuilder $builder): array
+    {
+        $account = $builder->connectedAccountValue() ?? $this->connectedAccountIdFor($record);
+
+        // TRI-STATE refund_application_fee (R-REFUND-SEMANTIC): null = UNSET, so the
+        // matrix supplies its ratified DEFAULT; an EXPLICIT true/false is RESPECTED
+        // and passed through — keeping the platform fee on a customer-fault refund
+        // (->refundApplicationFee(false)) is a legitimate policy and is also Stripe's
+        // own default, so it must NEVER be silently overridden to true.
+        $explicitFee = $builder->refundApplicationFeeValue();
+
+        if ($account !== null) {
+            // DIRECT: default TRUE when unset; an explicit false/true wins.
+            return [ChargeModel::Direct, $account, $explicitFee ?? true, false];
+        }
+
+        if ($builder->reverseTransferValue()) {
+            // DESTINATION: default TRUE when unset; an explicit false/true wins.
+            return [ChargeModel::Destination, null, $explicitFee ?? true, true];
+        }
+
+        // SEPARATE / plain platform: default FALSE (unset) — the explicit value is
+        // still honored for a caller that opts in on a separate charge.
+        return [null, null, $explicitFee ?? false, false];
     }
 
     private function moduleOn(): bool

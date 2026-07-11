@@ -23,6 +23,7 @@ use Gulf\Payments\Services\CustomerSync;
 use Gulf\Payments\Services\DisputeSync;
 use Gulf\Payments\Services\PayoutSync;
 use Gulf\Payments\Services\RefundSync;
+use Gulf\Payments\Services\TransferSync;
 use Gulf\Payments\Services\VaultSync;
 use Gulf\Payments\State\PaymentTransitioner;
 use Gulf\Payments\Support\NullMetrics;
@@ -229,6 +230,16 @@ final class WebhookController
             return $this->handlePayoutClassEvent($gateway, $event);
         }
 
+        // v2.0.0 Wave 5 (Money movement): transfer.created/reversed/updated are a
+        // SIDE BRANCH (payout-class precedent) — a transfer carries NO payments row
+        // to advance (§5.4), so they route to TransferSync and NEVER reach
+        // findByReference / the transitioner. transfer.updated is a PURE upsert of
+        // amount_reversed/status. Claim-first (gateway, event_id) exactly like
+        // payout.*; on the /connect stream the stored id is acct-prefixed.
+        if ($this->isTransferClassEvent($event->type)) {
+            return $this->handleTransferClassEvent($gateway, $event);
+        }
+
         // WAVE 2 (customers/vault): customer.* (cus_) and payment_method.* (pm_)
         // are a SIDE BRANCH — they carry NO payments row to advance, so they route
         // to CustomerSync/VaultSync and NEVER reach findByReference / the
@@ -390,7 +401,45 @@ final class WebhookController
                 return new Response('Duplicate', Response::HTTP_OK);
             }
 
-            $this->container->make(PayoutSync::class)->sync($gateway, $event);
+            // v2.0.0 Wave 5: a connected-account payout observed on the /connect
+            // stream carries $event->connectedAccountId — threaded so PayoutSync
+            // records the acct into the guarded connected_account_id column (a
+            // platform payout on the main stream carries null and is unaffected).
+            $this->container->make(PayoutSync::class)->sync($gateway, $event, $event->connectedAccountId);
+
+            return new Response('OK', Response::HTTP_OK);
+        });
+
+        return $response;
+    }
+
+    /**
+     * v2.0.0 Wave 5 (Money movement): the transfer-class SIDE BRANCH — mirrors
+     * handlePayoutClassEvent(). Claims the (gateway, event_id) dedupe slot FIRST
+     * (acct-prefixed on the /connect stream) so a redelivery no-ops, then routes
+     * transfer.created/reversed/updated to TransferSync (the SOLE writer of
+     * payment_transfers). It NEVER findByReference()s a payments row and NEVER
+     * touches the transitioner; transfer.updated is a PURE upsert of
+     * amount_reversed/status. The tenant is resolved from the current
+     * TenantResolver (null single-tenant).
+     */
+    private function handleTransferClassEvent(string $gateway, NormalizedEvent $event): Response
+    {
+        /** @var Response $response */
+        $response = DB::transaction(function () use ($gateway, $event): Response {
+            if (! $this->claimDedupeSlot($gateway, $event)) {
+                $this->meter('payments.webhook.duplicate', ['gateway' => $gateway]);
+                $this->logger?->info('payments.webhook.duplicate', [
+                    'gateway' => $gateway,
+                    'event_id' => $event->eventId,
+                    'connected_account' => $event->connectedAccountId,
+                ]);
+
+                return new Response('Duplicate', Response::HTTP_OK);
+            }
+
+            $this->container->make(TransferSync::class)
+                ->syncFromWebhook($gateway, $event, $this->gateways->currentTenantId());
 
             return new Response('OK', Response::HTTP_OK);
         });
@@ -523,6 +572,19 @@ final class WebhookController
     private function isPayoutClassEvent(string $type): bool
     {
         return str_starts_with($type, 'payout.');
+    }
+
+    /**
+     * v2.0.0 Wave 5 (Money movement): the transfer-class side-branch types routed
+     * to TransferSync (payout-class-style; never the transitioner). Only the three
+     * subtypes the sync actually consumes are handled; any other transfer.* falls
+     * to the parser's null-ignore (a clean 200) — never a payment mutation (§5.4).
+     */
+    private function isTransferClassEvent(string $type): bool
+    {
+        return $type === 'transfer.created'
+            || $type === 'transfer.reversed'
+            || $type === 'transfer.updated';
     }
 
     /**

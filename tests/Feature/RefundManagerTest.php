@@ -586,3 +586,108 @@ it('NIT-3: byCharge() sends a RefundRequest with chargeReference set and payment
         ->and($captured->chargeReference)->toBe('ch_explicit_1')
         ->and($captured->paymentIntentReference)->toBeNull();
 });
+
+// --- R-MATRIX-TESTGAP: the refund-on-connect matrix, end-to-end (all 3 rows) --
+//
+// Capture the RefundRequest the driver receives and assert EXACTLY the ratified
+// params per charge model (RefundManager::resolveRefundOnConnect). captureNext()
+// programs createRefund to snapshot the request and echo a succeeded RefundDetail.
+
+/**
+ * Program the driver's createRefund to write the received RefundRequest into
+ * $captured (by reference) and echo a succeeded RefundDetail.
+ */
+function captureNextRefundRequest(RefundManagementDriver $driver, ?RefundRequest &$captured): void
+{
+    $driver->program('createRefund', function (RefundRequest $request) use (&$captured): RefundDetail {
+        $captured = $request;
+
+        return new RefundDetail(
+            refundReference: 're_matrix_'.substr(md5($request->idempotencyKey), 0, 8),
+            gatewayReference: (string) ($request->paymentIntentReference ?? 'pi_matrix'),
+            chargeReference: $request->chargeReference,
+            amount: $request->amount ?? Money::of('40.00', 'USD'),
+            status: RefundStatus::Succeeded,
+            reason: $request->reason,
+            failureReason: null,
+            applicationFeeRefund: $request->refundApplicationFee ? 'fr_matrix' : null,
+            transferReversal: $request->reverseTransfer ? 'trr_matrix' : null,
+            connectedAccountId: $request->accountId,
+        );
+    });
+}
+
+it('DIRECT row: ->onConnectedAccount() emits stripe_account acct + refund_application_fee=true + NO reverse_transfer', function (): void {
+    loadPaymentModule('refunds');
+
+    $uuid = refundCharge('40.00');
+    $captured = null;
+    captureNextRefundRequest($this->driver, $captured);
+
+    Payments::refunds()->of($uuid)->fullAmount()->onConnectedAccount('acct_direct')->execute();
+
+    expect($captured)->not->toBeNull()
+        ->and($captured->accountId)->toBe('acct_direct')
+        ->and($captured->refundApplicationFee)->toBeTrue()
+        ->and($captured->reverseTransfer)->toBeFalse();
+});
+
+it('DESTINATION row: ->reverseTransfer() emits reverse_transfer=true + refund_application_fee=true + NO accountId/header', function (): void {
+    loadPaymentModule('refunds');
+
+    $uuid = refundCharge('40.00');
+    $captured = null;
+    captureNextRefundRequest($this->driver, $captured);
+
+    Payments::refunds()->of($uuid)->fullAmount()->reverseTransfer()->execute();
+
+    expect($captured)->not->toBeNull()
+        ->and($captured->reverseTransfer)->toBeTrue()
+        ->and($captured->refundApplicationFee)->toBeTrue()
+        ->and($captured->accountId)->toBeNull();
+});
+
+it('SEPARATE row: a plain platform refund emits NO header, NO reverse_transfer, NO forced application-fee refund', function (): void {
+    loadPaymentModule('refunds');
+
+    $uuid = refundCharge('40.00');
+    $captured = null;
+    captureNextRefundRequest($this->driver, $captured);
+
+    Payments::refunds()->of($uuid)->fullAmount()->execute();
+
+    expect($captured)->not->toBeNull()
+        ->and($captured->accountId)->toBeNull()
+        ->and($captured->reverseTransfer)->toBeFalse()
+        ->and($captured->refundApplicationFee)->toBeFalse();
+});
+
+// --- R-REFUND-SEMANTIC: tri-state refund_application_fee ----------------------
+
+it('DIRECT with an EXPLICIT ->refundApplicationFee(false) is RESPECTED (keeps the platform fee); UNSET defaults to true', function (): void {
+    loadPaymentModule('refunds');
+
+    // Explicit false — a customer-fault refund that KEEPS the platform fee.
+    $uuidA = refundCharge('40.00');
+    $capturedA = null;
+    captureNextRefundRequest($this->driver, $capturedA);
+    Payments::refunds()->of($uuidA)->fullAmount()->onConnectedAccount('acct_x')->refundApplicationFee(false)->execute();
+    expect($capturedA)->not->toBeNull()
+        ->and($capturedA->refundApplicationFee)->toBeFalse();
+
+    // Unset — the matrix default (true) applies.
+    $uuidB = refundCharge('40.00');
+    $capturedB = null;
+    captureNextRefundRequest($this->driver, $capturedB);
+    Payments::refunds()->of($uuidB)->fullAmount()->onConnectedAccount('acct_x')->execute();
+    expect($capturedB)->not->toBeNull()
+        ->and($capturedB->refundApplicationFee)->toBeTrue();
+
+    // Explicit true — stays true.
+    $uuidC = refundCharge('40.00');
+    $capturedC = null;
+    captureNextRefundRequest($this->driver, $capturedC);
+    Payments::refunds()->of($uuidC)->fullAmount()->onConnectedAccount('acct_x')->refundApplicationFee(true)->execute();
+    expect($capturedC)->not->toBeNull()
+        ->and($capturedC->refundApplicationFee)->toBeTrue();
+});

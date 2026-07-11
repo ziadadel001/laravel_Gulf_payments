@@ -483,7 +483,7 @@ Payments::flow('pay_now')->charge(Money::of('100.00','USD'))
 Payments::flow('pay_now')->charge(Money::of('100.00','USD'))
     ->onBehalfOf('acct_seller', transferTo: Money::of('90.00','USD'), fee: Money::of('10.00','USD'))->execute();
 
-// SEPARATE — a normal platform charge tagged with a transfer_group (the transfer op is Wave 5).
+// SEPARATE — a normal platform charge tagged with a transfer_group; move funds via connect()->transfer().
 Payments::flow('pay_now')->charge(Money::of('100.00','USD'))->transferGroup('order_9021')->execute();
 ```
 
@@ -494,12 +494,50 @@ Payments::flow('pay_now')->charge(Money::of('100.00','USD'))->transferGroup('ord
   `refund()` primitive is untouched).
 - **Boot-time gate:** a flow that carries a `connect` block fails on deploy if the driver
   disclaims `Capability::DirectCharge` / `DestinationCharge`.
-- **Not yet:** transfers / payouts / application-fee refunds and the full refund-on-connect
-  matrix are **Wave 5**.
+
+#### Money movement + refunds on connect (Wave 5)
+
+`Payments::connect()` also moves money once accounts exist and charges are made — each
+op routes writes through a **sole-writer** service so the API and `/connect` webhook
+paths converge on identical rows + events, gated on `Capability::Transfers` /
+`Capability::Payouts`.
+
+```php
+use Gulf\Payments\Data\{Money, TransferRequest, PayoutQuery};
+
+// Transfers (platform → connected account) — the SEPARATE-charge money leg.
+$tr = Payments::connect()->transfer(new TransferRequest(
+    amount: Money::of('90.00','USD'), currency: 'USD',
+    destinationAccount: 'acct_seller', transferGroup: 'order_9021',
+));                                                            // TransferCreated
+Payments::connect()->reverseTransfer($tr->reference, Money::of('30.00','USD')); // TransferReversed (DELTA)
+
+// Connected payouts (connected balance → seller's bank).
+Payments::connect()->createPayout('acct_seller', Money::of('90.00','USD'));      // PayoutReceived
+
+// Application-fee refund (Edge 2 single-owner of payment_fees.refunded_amount).
+Payments::connect()->refundApplicationFee('fee_123', Money::of('10.00','USD'));  // ApplicationFeeRefunded
+```
+
+- **Empty-account guard (money-safety):** `createPayout('' , …)` / `listPayouts` /
+  `retrievePayout` / `transfer(destinationAccount: '')` **throw** — an empty ref would
+  silently run on the **platform** balance (wrong-bank-account payout).
+- **Monotonic `amount_reversed` floor:** an out-of-order `transfer.updated` cannot regress
+  the stored reversal total, un-`reversed` a row, or fire a spurious `TransferReversed`.
+- **Refund-on-connect matrix** (`Payments::refunds()`): **direct** → `stripe_account` header +
+  `refund_application_fee`; **destination** (`->reverseTransfer()`) → `reverse_transfer` +
+  `refund_application_fee` on the platform; **separate/plain** → a plain refund.
+  `->refundApplicationFee()` is **tri-state** — unset takes the matrix default, an explicit
+  `false` is respected. Clawing back a **separate** transfer is `connect()->reverseTransfer()`,
+  never a refund param.
+- **Known limitation:** `createPayout()` sends no idempotency key in v2.0.0 (retry hazard;
+  optional caller key in v2.1) — reconcile via `listPayouts()` before retrying.
 
 Full guides: [`docs/connect/onboarding.md`](docs/connect/onboarding.md),
 [`docs/connect/webhooks.md`](docs/connect/webhooks.md),
-[`docs/connect/choosing-a-charge-model.md`](docs/connect/choosing-a-charge-model.md).
+[`docs/connect/choosing-a-charge-model.md`](docs/connect/choosing-a-charge-model.md),
+[`docs/connect/money-movement.md`](docs/connect/money-movement.md),
+[`docs/connect/refunds-on-connect.md`](docs/connect/refunds-on-connect.md).
 
 ## Business presets
 
@@ -530,7 +568,7 @@ PAYMENTS_PRESET=bookings
 ## The opt-in universal schema
 
 The core install is **2 tables**: `payments` (the ledger) and
-`payment_webhook_events` (the dedupe/audit store). Ten additional modules are
+`payment_webhook_events` (the dedupe/audit store). Twelve additional modules are
 available, each **dual-gated** — a `config('payments.schema.<module>')` flag
 **and** the table actually existing (`SchemaFeatures` memoizes
 `Schema::hasTable()`), so a flag with no migration published is a silent
@@ -549,7 +587,8 @@ makes zero extra queries.
 | Payouts | `schema.payouts` / `PAYMENTS_SCHEMA_PAYOUTS` | `payment_payouts` | Gateway payout/settlement records. |
 | Fees | `schema.fees` / `PAYMENTS_SCHEMA_FEES` | `payment_fees` | Gateway processing-fee records. |
 | Subscriptions | `schema.subscriptions` / `PAYMENTS_SCHEMA_SUBSCRIPTIONS` | `payment_subscriptions` (+ a `settle_attempts` column on `payments`) | Recurring-billing schedule rows + the settlement retry ceiling (see below). |
-| Connected accounts | `schema.connected_accounts` / `PAYMENTS_SCHEMA_CONNECTED_ACCOUNTS` | `payment_connected_accounts` | Stripe Connect `acct_` mirror per owner (type + `charges/payouts/details` flags, requirements, `deauthorized_at`), upserted from `Payments::connect()` and the `/connect` webhook. Needs `STRIPE_CONNECT_WEBHOOK_SECRET`. |
+| Connected accounts | `schema.connected_accounts` / `PAYMENTS_SCHEMA_CONNECTED_ACCOUNTS` | `payment_connected_accounts` | Stripe Connect `acct_` mirror per owner (type + `charges/payouts/details` flags, requirements, `deauthorized_at`), upserted from `Payments::connect()` and the `/connect` webhook. Needs `STRIPE_CONNECT_WEBHOOK_SECRET`. Also adds a guarded `payments.connected_account_id` column for direct-charge header replay. |
+| Transfers | `schema.transfers` / `PAYMENTS_SCHEMA_TRANSFERS` | `payment_transfers` | Platform→connected-account transfer records (amount, `amount_reversed` high-water mark, `transfer_group`, `source_transaction`, back-ref to the funding payment), upserted from `Payments::connect()->transfer()` and the `transfer.*` `/connect` webhook (Wave 5). The `fees` module also adds `payment_fees.refunded_amount` and `payouts` adds `payment_payouts.connected_account_id`. |
 
 Publish a module's migrations without selecting a gateway:
 

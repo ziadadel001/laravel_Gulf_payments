@@ -59,13 +59,19 @@ resolved status (`partially_refunded` / `refunded`) after the ledger move.
 | `byCharge(string $chargeReference)` | Refund a specific `ch_` instead of the payment's default charge. |
 | `metadata(array $metadata)` | Attach metadata to the gateway refund. |
 | `idempotencyKey(string $key)` | Supply the key explicitly — a retry reuses it, a new refund omits it (see below). |
-| `refundApplicationFee(bool = true)` | **Connect (dormant):** also refund the platform application fee. |
-| `reverseTransfer(bool = true)` | **Connect (dormant):** also reverse the destination transfer. |
-| `onConnectedAccount(string $acct)` | **Connect (dormant):** create the refund under a connected account (`Stripe-Account`). |
+| `refundApplicationFee(?bool)` | **Connect (live):** also refund the platform application fee. **Tri-state** — unset lets the matrix default apply (`true` for direct/destination), an explicit `false` is respected. |
+| `reverseTransfer(bool = true)` | **Connect (live):** select the **destination** row — reverse the auto-transfer (`reverse_transfer`). Not for direct charges. |
+| `onConnectedAccount(string $acct)` | **Connect (live):** select the **direct** row — refund under a connected account (`Stripe-Account` header). |
 | `execute(): PendingPayment` | **Terminal.** Persists the row-first row, calls the gateway, moves the ledger. |
 
-The Connect verbs are wired now but inert this release — they thread flags/
-overrides into the gateway request that only a Connect charge consumes.
+The Connect verbs are **live** (v2.0.0 Wave 5): each selects a row of the
+**refund-on-connect matrix**, which deterministically derives the exact Stripe params
+(`stripe_account` / `reverse_transfer` / `refund_application_fee`). A **direct** charge
+whose `connected_account_id` was persisted at charge time replays the header
+automatically with no verb. See
+[`connect/refunds-on-connect.md`](connect/refunds-on-connect.md) for the full matrix,
+the tri-state default, and why a destination refund **requires** an explicit
+`->reverseTransfer()`.
 
 ## Row-first uuid7 idempotency
 

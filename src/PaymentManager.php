@@ -40,7 +40,9 @@ use Gulf\Payments\Models\PaymentLineItem;
 use Gulf\Payments\Models\PaymentSubscription;
 use Gulf\Payments\Services\ConnectedAccountSync;
 use Gulf\Payments\Services\CustomerSync;
+use Gulf\Payments\Services\PayoutSync;
 use Gulf\Payments\Services\RefundSync;
+use Gulf\Payments\Services\TransferSync;
 use Gulf\Payments\Services\VaultSync;
 use Gulf\Payments\State\PaymentTransitioner;
 use Gulf\Payments\Support\SchemaFeatures;
@@ -262,6 +264,8 @@ class PaymentManager
             $this->gateways,
             $this->container->make(ConnectedAccountSync::class),
             $this->schemaFeatures(),
+            $this->container->make(TransferSync::class),
+            $this->container->make(PayoutSync::class),
         );
     }
 

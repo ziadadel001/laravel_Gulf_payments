@@ -9,7 +9,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 v2.0.0 completes the Stripe surface in additive waves on the frozen v1 core.
 **Wave 1 — Refunds complete. Wave 2 — Customers + vault writeback + `save_card` complete.
-Wave 3 — Connect accounts + ingress complete. Wave 4 — Connect charge models complete.**
+Wave 3 — Connect accounts + ingress complete. Wave 4 — Connect charge models complete.
+Wave 5 — Money movement (transfers / payouts / application-fee refunds) + the
+refund-on-connect matrix complete.**
+
+### Added — Wave 5 (Money movement + refund-on-connect)
+
+- **`Payments::connect()` money-movement ops** (each returns a final `Data` DTO /
+  `Collection`; writes route through a **sole-writer** service so the API path and the
+  `/connect` webhook path converge on identical rows + after-commit events):
+  - **Transfers** — `->transfer(TransferRequest)` / `->reverseTransfer($tr, ?Money)` /
+    `->retrieveTransfer($tr)` / `->listTransfers(TransferQuery)` (local-first). Sole
+    writer `Services\TransferSync` (`payment_transfers`); `TransferCreated` on insert,
+    **`TransferReversed` carrying the per-transition DELTA** on each genuine reversal
+    increase.
+  - **Connected payouts** — `->createPayout($acct, Money)` / `->listPayouts($acct, …)` /
+    `->retrievePayout($acct, $po)`. Sole writer `Services\PayoutSync` (`payment_payouts`),
+    stamping `connected_account_id`; `PayoutReceived` on insert.
+  - **Application-fee refunds** — `->refundApplicationFee($feeRef, ?Money)`. Edge 2 is
+    the **single owner** of `payment_fees.refunded_amount` + the `ApplicationFeeRefunded`
+    event.
+- **`Contracts\SupportsTransfers` + `Contracts\SupportsPayouts`** optional side-interfaces;
+  **`Enums\Capability` appends `Transfers` + `Payouts`** (append-only). New DTOs
+  `Data\{TransferRequest, Transfer, TransferQuery, Payout, PayoutQuery, ApplicationFeeQuery,
+  ApplicationFeeRefund}`; events `TransferCreated` / `TransferReversed` /
+  `ApplicationFeeRefunded`. New opt-in **`transfers`** module (`payment_transfers`) +
+  guarded ALTERs `payment_fees.refunded_amount` and `payment_payouts.connected_account_id`.
+- **The refund-on-connect matrix** (`RefundManager::resolveRefundOnConnect`, ONE
+  AUTHORITY) — deterministically derives the ratified refund params from the charge model:
+  - **Direct** (`connected_account_id` set / `->onConnectedAccount()`): `stripe_account`
+    header + `refund_application_fee` (default `true`), no `reverse_transfer`.
+  - **Destination** (`->reverseTransfer()`): `reverse_transfer=true` +
+    `refund_application_fee` (default `true`) on the **platform**, **no** header.
+  - **Separate / plain platform**: a plain refund (no header, no `reverse_transfer`,
+    `refund_application_fee` default `false`); the separate transfer is clawed back with
+    `Payments::connect()->reverseTransfer()`, **never** a refund param.
+  `fr_` / `trr_` are stored as **1:1 attributes** on the `payment_refunds` row (not
+  mirrored into fees/transfers — no double-bookkeeping).
+- **`RefundBuilder::refundApplicationFee()` is TRI-STATE** (`?bool`): **unset** lets the
+  matrix apply its default; an **explicit `false` is respected on every row** (keeping the
+  platform fee on a customer-fault refund is a legitimate policy and Stripe's own default),
+  so the matrix never silently overrides it. `refundApplicationFeeValue(): ?bool`.
+
+### Fixed — Wave 5
+
+- **Monotonic `amount_reversed` floor (R-REVERSE).** `TransferSync` now treats the stored
+  `amount_reversed` as a **high-water mark**: an out-of-order `transfer.updated` (a stale
+  redelivery carrying a lower total) can no longer regress the stored reversal total, flip a
+  fully-`reversed` row back to `partially_reversed`, or fire a spurious `TransferReversed`.
+  The persisted status and the reversal delta are both derived from the floored value. On a
+  partial table lacking the `amount_reversed` column the reversal event is **skipped** rather
+  than fired with a double-counting cumulative.
+- **Empty-account money-safety guard (R-PAYOUT-GUARD).** `createPayout()` / `listPayouts()` /
+  `retrievePayout()` reject an empty (or whitespace) account reference with
+  `InvalidArgumentException` at the manager boundary — an empty ref would otherwise fall
+  through the header emission and silently run on the **platform** balance (a wrong-bank-account
+  payout). `transfer()` likewise rejects an empty `destinationAccount`.
+
+### Docs — Wave 5
+
+- **New** [`docs/connect/refunds-on-connect.md`](docs/connect/refunds-on-connect.md) — the
+  single-authority refund matrix (merchant-of-record, where the `pi_` lives, exact params per
+  model, the `fr_`/`trr_` 1:1 note, the `reverseTransfer()`-is-not-a-refund-param rule, the
+  destination-refund `->reverseTransfer()` requirement, the tri-state default).
+- **New** [`docs/connect/money-movement.md`](docs/connect/money-movement.md) — transfers /
+  payouts / application-fee refunds, the empty-account guard, and the `createPayout` retry
+  hazard (no idempotency key in v2.0.0; optional caller key in v2.1).
+- Updated `docs/refunds.md` (live Connect verbs + tri-state),
+  `docs/recipes/marketplace-destination-charges.md` (teach first-class
+  `->directTo()`/`->onBehalfOf()`/`connect()->transfer()` instead of the `gatewayOptions`
+  escape hatch), and `docs/known-limitations.md` (first-class marketplace / split payments
+  **CLOSED** for Stripe).
+
+### Known limitation — Wave 5 (accepted)
+
+- **`createPayout()` sends no idempotency key in v2.0.0.** A client-side retry of an
+  unobserved response can create a second payout; reconcile via `listPayouts()` /
+  `retrievePayout()` before retrying. An optional caller-supplied key is planned for v2.1.
 
 ### Added — Wave 4 (Connect charge models)
 

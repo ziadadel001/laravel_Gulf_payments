@@ -96,9 +96,17 @@ half‑built. See `UPGRADING.md` → "Not in v1" for the versioning contract.
   and `php artisan payments:make:gateway` scaffolds a new driver; only Stripe ships.
 - **`payments:backfill-disputes` / `payments:backfill-payouts`** (see caveat #1).
 - **Vault card‑detail enrichment** (see caveat #2).
-- **First‑class marketplace / split payments** (`Capability::Transfer` /
-  `SupportsTransfers`). The 1.0 path is the documented `->gatewayOptions()` escape
-  hatch — see `docs/recipes/marketplace-destination-charges.md`.
+- **First‑class marketplace / split payments** — **CLOSED for Stripe in v2.0.0
+  (Waves 4–5).** The three Connect charge models are first-class builder verbs
+  (`->directTo()` / `->onBehalfOf()` / `->transferGroup()`), and money movement is
+  `Payments::connect()->transfer()` / `->reverseTransfer()` / `->createPayout()` /
+  `->refundApplicationFee()` via `Capability::Transfers` / `Capability::Payouts` +
+  `Contracts\SupportsTransfers` / `SupportsPayouts`, with the full refund-on-connect
+  matrix. The old `gatewayOptions` escape hatch still works but is no longer required —
+  see `docs/connect/choosing-a-charge-model.md`, `docs/connect/money-movement.md`,
+  `docs/connect/refunds-on-connect.md`, and the updated
+  `docs/recipes/marketplace-destination-charges.md`. (A gateway-agnostic transfer
+  abstraction across a *second* PSP remains future work.)
 - **FX / multi‑currency settlement columns** — amounts are stored in their charged
   currency only.
 - **A Tier‑B (double‑entry) ledger** — the opt‑in `ledger` module is a Tier‑A

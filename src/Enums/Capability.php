@@ -41,4 +41,8 @@ enum Capability
     // --- v2.0.0 Wave 4 (connect charge models): additive, appended cases ---
     case DirectCharge;         // Stripe-Account header + application_fee_amount (pi_ on the connected account)
     case DestinationCharge;    // transfer_data[destination] + on_behalf_of + application_fee_amount (pi_ on the platform)
+
+    // --- v2.0.0 Wave 5 (money movement): additive, appended cases ---
+    case Transfers;            // the transfer surface (Contracts\SupportsTransfers); SeparateChargesAndTransfers rides this
+    case Payouts;              // the payout + application-fee-refund surface (Contracts\SupportsPayouts)
 }
