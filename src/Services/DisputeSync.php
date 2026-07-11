@@ -9,6 +9,7 @@ use Gulf\Payments\Data\NormalizedEvent;
 use Gulf\Payments\Events\DisputeClosed;
 use Gulf\Payments\Events\DisputeOpened;
 use Gulf\Payments\Models\PaymentDispute;
+use Gulf\Payments\Support\Redactor;
 use Gulf\Payments\Support\SchemaFeatures;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -55,9 +56,19 @@ final class DisputeSync
 
     private const RESOLVED_STATUSES = ['won', 'lost', 'warning_closed'];
 
+    /**
+     * Per-instance memo of Schema::hasColumn() probes for the v2.1 additive
+     * columns (reason, raw), so a disputes table without the v2.1 ALTER is never
+     * written a column it lacks (R1 lesson).
+     *
+     * @var array<string, bool>
+     */
+    private array $columnExists = [];
+
     public function __construct(
         private readonly SchemaFeatures $schema,
         private readonly Dispatcher $events,
+        private readonly Redactor $redactor,
     ) {}
 
     public function sync(string $gateway, PaymentRecord $payment, NormalizedEvent $event): void
@@ -109,6 +120,19 @@ final class DisputeSync
                 $row->resolved_at = Carbon::now();
             }
 
+            // v2.1 additive columns (guarded — they ship with the v2.1 disputes
+            // ALTER). `reason` is the single most decision-relevant chargeback
+            // field; `raw` is the lossless redacted backstop every other sync
+            // table already carries.
+            $reason = $object['reason'] ?? null;
+            if (is_string($reason) && $reason !== '' && $this->hasColumn('reason')) {
+                $row->setAttribute('reason', $reason);
+            }
+
+            if ($this->hasColumn('raw')) {
+                $row->setAttribute('raw', $this->redactor->redact($object));
+            }
+
             $row->event_id = $event->eventId;
             $row->tenant_id = $payment->tenantId();
         };
@@ -148,5 +172,24 @@ final class DisputeSync
                 $this->events->dispatch(new DisputeClosed($row));
             }
         });
+    }
+
+    /**
+     * Probe (and memoize) whether a column exists on the payment_disputes table,
+     * so a partial / un-migrated table (one missing the v2.1 ALTER) is never
+     * written a column it lacks (R1 lesson).
+     */
+    private function hasColumn(string $column): bool
+    {
+        if (array_key_exists($column, $this->columnExists)) {
+            return $this->columnExists[$column];
+        }
+
+        $table = $this->schema->tableFor('disputes') ?? 'payment_disputes';
+
+        return $this->columnExists[$column] = (new PaymentDispute)
+            ->getConnection()
+            ->getSchemaBuilder()
+            ->hasColumn($table, $column);
     }
 }

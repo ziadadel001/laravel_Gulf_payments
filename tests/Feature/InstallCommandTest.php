@@ -64,6 +64,52 @@ it('installs stripe non-interactively via --gateway', function (): void {
         ->and($this->tmpFiles->exists($this->tmpBase.'/config/payments.php'))->toBeTrue();
 });
 
+it('publishes the opt-in checkout stub via --stubs (B-3/J5)', function (): void {
+    // A real app always has routes/web.php; seed it so the route fragment appends.
+    $this->tmpFiles->ensureDirectoryExists($this->tmpBase.'/routes');
+    $this->tmpFiles->put($this->tmpBase.'/routes/web.php', "<?php\n");
+
+    $this->artisan('payments:install', ['--gateway' => ['stripe'], '--stubs' => true, '--no-interaction' => true])
+        ->assertExitCode(0);
+
+    $controller = $this->tmpBase.'/app/Http/Controllers/Payments/CheckoutController.php';
+    $routes = $this->tmpBase.'/routes/web.php';
+
+    expect($this->tmpFiles->exists($controller))->toBeTrue()
+        ->and($this->tmpFiles->get($controller))->toContain('final class CheckoutController')
+        ->and($this->tmpFiles->get($controller))->toContain("Payments::flow('pay_now')")
+        ->and($this->tmpFiles->get($routes))->toContain('payments/checkout/{order}')
+        ->and($this->tmpFiles->get($routes))->toContain('gulf/payments:stripe-checkout-route');
+});
+
+it('does not scatter HTTP stubs on a bare install (no --stubs)', function (): void {
+    $this->artisan('payments:install', ['--gateway' => ['stripe'], '--no-interaction' => true])
+        ->assertExitCode(0);
+
+    expect($this->tmpFiles->exists($this->tmpBase.'/app/Http/Controllers/Payments/CheckoutController.php'))
+        ->toBeFalse();
+});
+
+it('is idempotent when --stubs is re-run (checkout stub not clobbered or duplicated)', function (): void {
+    $this->tmpFiles->ensureDirectoryExists($this->tmpBase.'/routes');
+    $this->tmpFiles->put($this->tmpBase.'/routes/web.php', "<?php\n");
+
+    $args = ['--gateway' => ['stripe'], '--stubs' => true, '--no-interaction' => true];
+
+    $this->artisan('payments:install', $args)->assertExitCode(0);
+
+    // Simulate the dev parameterizing their published controller.
+    $controller = $this->tmpBase.'/app/Http/Controllers/Payments/CheckoutController.php';
+    $this->tmpFiles->put($controller, "<?php // my edited checkout\n");
+
+    $this->artisan('payments:install', $args)->assertExitCode(0);
+
+    // SkipIfExists: the edited copy survives; AppendMarkers: the route block is not doubled.
+    expect($this->tmpFiles->get($controller))->toBe("<?php // my edited checkout\n")
+        ->and(substr_count($this->tmpFiles->get($this->tmpBase.'/routes/web.php'), 'gulf/payments:stripe-checkout-route'))
+        ->toBe(2); // one open + one close marker line, not four
+});
+
 it('installs every gateway with --all', function (): void {
     $this->registry->register(new MissingSdkInstaller);
 
@@ -169,6 +215,75 @@ it('errors on an unknown --with module', function (): void {
     $this->artisan('payments:install', ['--with' => ['not_a_module'], '--no-interaction' => true])
         ->expectsOutputToContain('Unknown schema module')
         ->assertExitCode(1);
+});
+
+it('surfaces the Connect webhook secret placeholder in .env only when connected_accounts is enabled (B-2)', function (): void {
+    config()->set('payments.schema.connected_accounts', true);
+
+    $this->artisan('payments:install', ['--gateway' => ['stripe'], '--no-interaction' => true])
+        ->expectsOutputToContain('STRIPE_CONNECT_WEBHOOK_SECRET')
+        ->assertExitCode(0);
+
+    // The distinct Connect signing-secret placeholder lands in .env.
+    $env = $this->tmpFiles->get($this->tmpBase.'/.env');
+
+    expect($env)->toContain('STRIPE_CONNECT_WEBHOOK_SECRET=');
+});
+
+it('emits no Connect wiring for a plain (non-Connect) stripe install (B-2)', function (): void {
+    // connected_accounts is off by default; a card-only install stays at the
+    // three core keys with no dead Connect output.
+    $this->artisan('payments:install', ['--gateway' => ['stripe'], '--no-interaction' => true])
+        ->doesntExpectOutputToContain('STRIPE_CONNECT_WEBHOOK_SECRET')
+        ->doesntExpectOutputToContain('/stripe/connect')
+        ->assertExitCode(0);
+
+    $env = $this->tmpFiles->get($this->tmpBase.'/.env');
+
+    expect($env)->toContain('STRIPE_SECRET=')
+        ->and($env)->not->toContain('STRIPE_CONNECT_WEBHOOK_SECRET');
+});
+
+it('gates the installer env keys + post-install notes on the connected_accounts flag (B-2)', function (): void {
+    $installer = new StripeInstaller;
+
+    // Connect OFF (default): three core keys, no connect notes.
+    config()->set('payments.schema.connected_accounts', false);
+
+    expect($installer->envKeys())->not->toHaveKey('STRIPE_CONNECT_WEBHOOK_SECRET');
+
+    $offNotes = implode("\n", $installer->postInstallNotes());
+    expect($offNotes)->not->toContain('STRIPE_CONNECT_WEBHOOK_SECRET')
+        ->and($offNotes)->not->toContain('/stripe/connect');
+
+    // Connect ON: extra env key + two Connect notes (set the secret; add the
+    // second /connect endpoint), using the configured webhook prefix.
+    config()->set('payments.schema.connected_accounts', true);
+
+    expect($installer->envKeys())->toHaveKey('STRIPE_CONNECT_WEBHOOK_SECRET');
+
+    $onNotes = $installer->postInstallNotes();
+    $onBlob = implode("\n", $onNotes);
+
+    expect($onBlob)->toContain('STRIPE_CONNECT_WEBHOOK_SECRET')
+        ->and($onBlob)->toContain('POST /payments/webhook/stripe/connect')
+        // Both dedicated Connect notes are present (2 more than the 4 core notes).
+        ->and($onNotes)->toHaveCount(6)
+        ->and(collect($onNotes)->filter(fn (string $n): bool => str_contains($n, 'stripe/connect')))->toHaveCount(2);
+});
+
+it('honours a custom webhook prefix in the Connect endpoint note (B-2)', function (): void {
+    config()->set('payments.schema.connected_accounts', true);
+    config()->set('payments.webhooks.prefix', 'hooks/pay');
+
+    // Only the Connect note is prefix-driven; the core webhook note is fixed.
+    $connectNotes = collect((new StripeInstaller)->postInstallNotes())
+        ->filter(fn (string $n): bool => str_contains($n, 'stripe/connect'))
+        ->values();
+
+    expect($connectNotes)->toHaveCount(2)
+        ->and($connectNotes->implode("\n"))->toContain('POST /hooks/pay/stripe/connect')
+        ->and($connectNotes->implode("\n"))->not->toContain('payments/webhook');
 });
 
 it('installs stripe via the interactive multiselect', function (): void {

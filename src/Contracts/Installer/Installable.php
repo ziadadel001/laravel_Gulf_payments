@@ -55,6 +55,12 @@ interface Installable
     public function stubs(): array;
 
     /**
+     * Publish the opt-in stubs (via each stub's MergeStrategy). Invoked only when
+     * the operator asks for them (`payments:install --stubs`); MUST be idempotent.
+     */
+    public function publishStubs(InstallContext $ctx, InstallResult $result): void;
+
+    /**
      * Next-step lines printed after a successful install.
      *
      * @return string[]

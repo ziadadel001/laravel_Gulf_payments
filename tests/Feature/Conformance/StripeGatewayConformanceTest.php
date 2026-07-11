@@ -7,8 +7,10 @@ namespace Gulf\Payments\Tests\Feature\Conformance;
 use Gulf\Payments\Contracts\GatewayDriver;
 use Gulf\Payments\Data\ConnectAccountRequest;
 use Gulf\Payments\Data\FlowContext;
+use Gulf\Payments\Data\GatewayResponse;
 use Gulf\Payments\Data\Money;
 use Gulf\Payments\Data\RefundRequest;
+use Gulf\Payments\Data\TransferRequest;
 use Gulf\Payments\Enums\AccountType;
 use Gulf\Payments\Enums\PaymentStatus;
 use Gulf\Payments\Enums\RefundReason;
@@ -21,9 +23,11 @@ use Gulf\Payments\Testing\DriverConformanceTest;
 use Stripe\Account as StripeAccount;
 use Stripe\Checkout\Session as CheckoutSession;
 use Stripe\PaymentIntent;
+use Stripe\Payout as StripePayout;
 use Stripe\Refund;
 use Stripe\SetupIntent;
 use Stripe\StripeClient;
+use Stripe\Transfer as StripeTransfer;
 
 /**
  * The REAL-driver conformance run (WAVE4_BRIEF.md item A), entirely
@@ -111,12 +115,37 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
             ]),
         ]);
 
+        // v2.1 (MF-7): the transfers double mints a deterministic tr_ so the
+        // money-movement round-trip fixture can build a transfer.created event from
+        // the id createTransfer() ACTUALLY produced.
+        $transfers = $this->serviceDouble([
+            'create' => fn (array $params, array $opts = []): StripeTransfer => StripeTransfer::constructFrom([
+                'id' => 'tr_test_conformance_0001',
+                'object' => 'transfer',
+                'amount' => 9000,
+                'currency' => 'usd',
+                'amount_reversed' => 0,
+                'destination' => 'acct_test_conformance_0001',
+            ]),
+        ]);
+
+        // v2.1 (MF-7): the payouts double backs the Payouts capability probe.
+        $payouts = $this->serviceDouble([
+            'create' => fn (array $params, array $opts = []): StripePayout => StripePayout::constructFrom([
+                'id' => 'po_test_conformance_0001',
+                'object' => 'payout',
+                'amount' => 9000,
+                'currency' => 'usd',
+                'status' => 'pending',
+            ]),
+        ]);
+
         $checkout = new class($sessions)
         {
             public function __construct(public object $sessions) {}
         };
 
-        $client = new class($paymentIntents, $checkout, $refunds, $setupIntents, $accounts) extends StripeClient
+        $client = new class($paymentIntents, $checkout, $refunds, $setupIntents, $accounts, $transfers, $payouts) extends StripeClient
         {
             public function __construct(
                 private readonly object $paymentIntentsDouble,
@@ -124,6 +153,8 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
                 private readonly object $refundsDouble,
                 private readonly object $setupIntentsDouble,
                 private readonly object $accountsDouble,
+                private readonly object $transfersDouble,
+                private readonly object $payoutsDouble,
             ) {}
 
             public function __get($name)
@@ -134,6 +165,8 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
                     'refunds' => $this->refundsDouble,
                     'setupIntents' => $this->setupIntentsDouble,
                     'accounts' => $this->accountsDouble,
+                    'transfers' => $this->transfersDouble,
+                    'payouts' => $this->payoutsDouble,
                     default => null,
                 };
             }
@@ -152,6 +185,14 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
             'Void' => fn (GatewayDriver $driver) => $driver->void('pi_conformance_probe'),
             'Refund' => fn (GatewayDriver $driver) => $driver->refund('pi_conformance_probe'),
             'ConnectedAccounts' => fn (GatewayDriver $driver) => $driver->createAccount(new ConnectAccountRequest(type: AccountType::Express)),
+            // v2.1 (MF-7, D6-3 fold-in): the Wave-5 money-movement capabilities now
+            // have direct 1:1 primitive probes backed by the transfers/payouts doubles.
+            'Transfers' => fn (GatewayDriver $driver) => $driver->createTransfer(new TransferRequest(
+                amount: Money::ofMinor(9000, 'USD'),
+                currency: 'USD',
+                destinationAccount: 'acct_test_conformance_0001',
+            )),
+            'Payouts' => fn (GatewayDriver $driver) => $driver->createPayout('acct_test_conformance_0001', Money::ofMinor(9000, 'USD')),
         ];
     }
 
@@ -319,6 +360,39 @@ final class StripeGatewayConformanceTest extends DriverConformanceTest
                 'payload' => $payload,
                 'headers' => fn (string $p): array => ['Stripe-Signature' => $this->signConnect($p)],
                 'expectedAccount' => 'acct_test_conformance_0001',
+            ],
+        ];
+    }
+
+    protected function moneyMovementWebhookFixtures(): array
+    {
+        // The transfers double's create() mints tr_test_conformance_0001; a
+        // transfer.created event on that SAME id must be matchable by
+        // StripeWebhookParser (object.object === 'transfer' keys on object.id) — the
+        // tr_ REFERENCE ROUND-TRIP for the Wave-5 money-movement side branch.
+        return [
+            [
+                'initiate' => fn (GatewayDriver $driver): GatewayResponse => $driver->createTransfer(new TransferRequest(
+                    amount: Money::ofMinor(9000, 'USD'),
+                    currency: 'USD',
+                    destinationAccount: 'acct_test_conformance_0001',
+                    transferGroup: 'grp_conformance',
+                )),
+                'payload' => fn (string $ref): string => (string) json_encode([
+                    'id' => 'evt_conformance_tr_'.substr(md5($ref), 0, 12),
+                    'object' => 'event',
+                    'type' => 'transfer.created',
+                    'created' => 1700000000,
+                    'data' => ['object' => [
+                        'id' => $ref,
+                        'object' => 'transfer',
+                        'amount' => 9000,
+                        'currency' => 'usd',
+                        'amount_reversed' => 0,
+                        'destination' => 'acct_test_conformance_0001',
+                    ]],
+                ]),
+                'headers' => fn (string $payload): array => ['Stripe-Signature' => $this->sign($payload)],
             ],
         ];
     }

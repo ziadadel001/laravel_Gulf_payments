@@ -815,7 +815,14 @@ final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsCo
                 'metadata' => $request->metadata !== [] ? $request->metadata : null,
             ], static fn (mixed $value): bool => $value !== null);
 
-            return $this->wrapTransfer($this->stripe->transfers->create($params));
+            // A retried/concurrent transfer of the SAME amount to the SAME
+            // destination (+group) shares a DETERMINISTIC key so Stripe dedupes
+            // the second call rather than double-moving real money (SPEC §4.5).
+            // Mirrors the frozen cap:/void:/refund: precedent. Transfers are
+            // platform-scoped, so no Stripe-Account header rides.
+            $key = 'transfer:'.$request->destinationAccount.':'.$request->amount->minorUnits().':'.($request->transferGroup ?? '');
+
+            return $this->wrapTransfer($this->stripe->transfers->create($params, $this->requestOptions($key)));
         } catch (ApiErrorException $e) {
             throw $this->errors->map($e);
         }
@@ -836,7 +843,13 @@ final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsCo
             // object itself does not, and TransferSync derives the reversal DELTA +
             // the TransferReversed amount from the transfer's cumulative
             // amount_reversed. A transfer is platform-scoped, so no header rides.
-            $this->stripe->transfers->createReversal($transferRef, $params);
+            //
+            // The reversal carries a DETERMINISTIC idempotency key (ref + amount)
+            // so a retried reversal is deduped by Stripe rather than double-
+            // reversing (SPEC §4.5); the re-read retrieve needs none.
+            $key = 'reverse:'.$transferRef.':'.($amount?->minorUnits() ?? 'full');
+
+            $this->stripe->transfers->createReversal($transferRef, $params, $this->requestOptions($key));
 
             return $this->wrapTransfer($this->stripe->transfers->retrieve($transferRef, []));
         } catch (ApiErrorException $e) {
@@ -894,9 +907,15 @@ final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsCo
         $this->requirePayouts();
 
         try {
+            // A retried payout for the SAME amount on the SAME connected account
+            // shares a DETERMINISTIC key so Stripe dedupes it rather than double-
+            // paying out real money (SPEC §4.5). The key rides ALONGSIDE the
+            // Stripe-Account header on the platform key.
+            $key = 'payout:'.$connectedAccountRef.':'.$amount->minorUnits();
+
             $payout = $this->stripe->payouts->create(
                 ['amount' => $amount->minorUnits(), 'currency' => strtolower($amount->currency())],
-                $this->requestOptions('', $connectedAccountRef),
+                $this->requestOptions($key, $connectedAccountRef),
             );
 
             return $this->wrapPayout($payout);
@@ -953,8 +972,13 @@ final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsCo
                 $params['amount'] = $amount->minorUnits();
             }
 
-            // PLATFORM-scoped (application fees live on the platform) — NO header.
-            $refund = $this->stripe->applicationFees->createRefund($applicationFeeRef, $params);
+            // A retried application-fee refund of the SAME amount on the SAME fee
+            // shares a DETERMINISTIC key so Stripe dedupes it rather than double-
+            // refunding (SPEC §4.5). PLATFORM-scoped (application fees live on the
+            // platform) — NO Stripe-Account header.
+            $key = 'appfeerefund:'.$applicationFeeRef.':'.($amount?->minorUnits() ?? 'full');
+
+            $refund = $this->stripe->applicationFees->createRefund($applicationFeeRef, $params, $this->requestOptions($key));
 
             return $this->wrapApplicationFeeRefund($refund);
         } catch (ApiErrorException $e) {
@@ -1245,7 +1269,25 @@ final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsCo
             $params['automatic_payment_methods'] = ['enabled' => true];
         }
 
+        $this->applyScaParam($params, $ctx);
+
         return $params + $ctx->gatewayOptions;
+    }
+
+    /**
+     * Wire the config-declared `sca` flow param onto Stripe's 3DS control:
+     * `sca => 'any'` forces `request_three_d_secure = 'any'` (always challenge);
+     * `'required'` or an absent value omits it entirely, leaving Stripe's
+     * `automatic` default. This is the ONLY 3DS knob and is shared by
+     * paymentIntentParams() and setupIntentParams() (save_card symmetry).
+     *
+     * @param  array<string, mixed>  $params
+     */
+    private function applyScaParam(array &$params, FlowContext $ctx): void
+    {
+        if (($ctx->params['sca'] ?? null) === 'any') {
+            $params['payment_method_options']['card']['request_three_d_secure'] = 'any';
+        }
     }
 
     /**
@@ -1454,6 +1496,8 @@ final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsCo
         if ($ctx->paymentMethod === null) {
             $params['automatic_payment_methods'] = ['enabled' => true];
         }
+
+        $this->applyScaParam($params, $ctx);
 
         return $params + $ctx->gatewayOptions;
     }

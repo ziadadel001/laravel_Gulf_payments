@@ -21,9 +21,9 @@ final class UnknownFlowParamKeysRule implements DoctorRule
      * @var array<string, list<string>>
      */
     private const KNOWN_PARAMS = [
-        'payment_intent' => ['capture', 'confirmation', 'sca'],
-        'authorize_capture' => ['capture', 'hold_for', 'on_expiry'],
-        'deposit_balance' => ['deposit', 'balance', 'settle', 'off_session'],
+        'payment_intent' => ['capture', 'confirmation', 'sca', 'gateway_options'],
+        'authorize_capture' => ['capture', 'hold_for', 'on_expiry', 'gateway_options'],
+        'deposit_balance' => ['deposit', 'balance', 'settle', 'off_session', 'gateway_options'],
     ];
 
     public function key(): string

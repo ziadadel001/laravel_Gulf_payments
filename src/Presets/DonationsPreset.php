@@ -9,10 +9,9 @@ use Gulf\Payments\Contracts\ConfigPreset;
 /**
  * "donations" — pay-by-link hosted checkout, one-off gift amounts.
  *
- * Adds a 'donation' flow entry (needs the 'hosted_checkout' strategy — see
- * FABLE_ROADMAP.md). The "cover the fees" math itself is deliberately NOT
- * package logic (see docs/recipes/cover-fees.md) — this preset only wires the
- * flow shape.
+ * Adds a 'donation' flow entry (the shipped 'hosted_checkout' strategy). The
+ * "cover the fees" math itself is deliberately NOT package logic (see
+ * docs/recipes/cover-fees.md) — this preset only wires the flow shape.
  */
 final class DonationsPreset implements ConfigPreset
 {

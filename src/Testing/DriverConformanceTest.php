@@ -7,9 +7,12 @@ namespace Gulf\Payments\Testing;
 use Gulf\Payments\Contracts\GatewayDriver;
 use Gulf\Payments\Contracts\SupportsConnectedAccounts;
 use Gulf\Payments\Contracts\SupportsConnectedAccountScoping;
+use Gulf\Payments\Contracts\SupportsPayouts;
 use Gulf\Payments\Contracts\SupportsRefundManagement;
 use Gulf\Payments\Contracts\SupportsSetupIntents;
+use Gulf\Payments\Contracts\SupportsTransfers;
 use Gulf\Payments\Data\FlowContext;
+use Gulf\Payments\Data\GatewayResponse;
 use Gulf\Payments\Data\RefundRequest;
 use Gulf\Payments\Enums\Capability;
 use Gulf\Payments\Enums\PaymentStatus;
@@ -534,6 +537,84 @@ abstract class DriverConformanceTest extends TestCase
                 $fixture['expectedAccount'],
                 $event->connectedAccountId,
                 "connectWebhookFixtures()[{$i}]: parseConnectWebhook() did not lift connectedAccountId from the event's top-level 'account'.",
+            );
+        }
+    }
+
+    /**
+     * v2.1 (MF-7) — OPTIONAL money-movement webhook round-trip fixtures. A driver
+     * that implements Contracts\SupportsTransfers (or SupportsPayouts) overrides
+     * this to prove the tr_/po_ a money-movement primitive ACTUALLY mints is
+     * matchable by parseWebhook() of the corresponding raw event bytes — the same
+     * reference-round-trip invariant as Assertion 5, extended to the Wave-5 money-
+     * movement side branch. transfer / payout events are routed to TransferSync /
+     * PayoutSync (never the transitioner), so a parser that stopped keying them on
+     * their OWN id would silently 200-ignore every such webhook despite money
+     * having moved. Default [] (the assertion below skips) so a driver WITHOUT the
+     * side-interface — or one that does not opt in — is unaffected.
+     *
+     * Each fixture's `initiate` runs ONE money-movement primitive against the
+     * driver and returns its GatewayResponse; `payload` builds the raw event bytes
+     * FROM the reference that op actually produced (not a hand-typed literal — that
+     * is what makes it a genuine round-trip). Same $headers shape as
+     * webhookFixtures().
+     *
+     * @return list<array{
+     *     initiate: \Closure(GatewayDriver): GatewayResponse,
+     *     payload: \Closure(string $storedReference): string,
+     *     headers?: array<string, mixed>|\Closure(string $payload): array<string, mixed>,
+     * }>
+     */
+    protected function moneyMovementWebhookFixtures(): array
+    {
+        return [];
+    }
+
+    /**
+     * Assertion 10 (v2.1, MF-7) — the money-movement REFERENCE ROUND-TRIP: for
+     * every fixture, the tr_/po_ a money-movement primitive minted must be
+     * matchable by parseWebhook() of the corresponding transfer.* / payout.* event
+     * bytes. Guarded by instanceof SupportsTransfers|SupportsPayouts so a subclass
+     * without either side-interface skips — consistent with the Wave-1/2/3
+     * optional-surface skips. Skipped for a driver that registers no fixtures.
+     */
+    final public function test_money_movement_reference_round_trip(): void
+    {
+        $fixtures = $this->moneyMovementWebhookFixtures();
+
+        if ($fixtures === []) {
+            self::markTestSkipped('No moneyMovementWebhookFixtures() registered for this driver.');
+        }
+
+        foreach ($fixtures as $i => $fixture) {
+            $driver = $this->makeDriver();
+
+            self::assertTrue(
+                $driver instanceof SupportsTransfers || $driver instanceof SupportsPayouts,
+                "moneyMovementWebhookFixtures()[{$i}] is registered but the driver implements neither SupportsTransfers nor SupportsPayouts.",
+            );
+
+            $response = ($fixture['initiate'])($driver);
+            $storedReference = $response->gatewayReference();
+
+            self::assertNotNull(
+                $storedReference,
+                "moneyMovementWebhookFixtures()[{$i}]: the money-movement op produced no reference to round-trip against.",
+            );
+
+            $payload = ($fixture['payload'])($storedReference);
+            $headers = $fixture['headers'] ?? [];
+            $headers = $headers instanceof \Closure ? $headers($payload) : $headers;
+            $event = $driver->parseWebhook($payload, $headers);
+
+            self::assertNotNull(
+                $event,
+                "moneyMovementWebhookFixtures()[{$i}]: parseWebhook() returned null for an event built from the driver's OWN minted reference ({$storedReference}) — this money-movement row would be permanently unmatched by every webhook.",
+            );
+            self::assertSame(
+                $storedReference,
+                $event->gatewayReference,
+                "moneyMovementWebhookFixtures()[{$i}]: parseWebhook()'s gatewayReference ({$event->gatewayReference}) does not match the reference the money-movement op minted ({$storedReference}).",
             );
         }
     }

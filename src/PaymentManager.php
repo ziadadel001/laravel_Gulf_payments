@@ -1491,6 +1491,15 @@ class PaymentManager
         /** @var array<string, mixed> $params */
         $params = $flowConfig['params'] ?? [];
 
+        // v2.1 (B-1): the reserved gateway-options passthrough. Config-only base
+        // ('payments.flows.<name>.params.gateway_options'), overlaid builder-wins by
+        // ->withGatewayOptions(). The driver already folds FlowContext::$gatewayOptions
+        // into the PaymentIntent / Checkout payload, so no driver change is needed.
+        /** @var array<string, mixed> $configGatewayOptions */
+        $configGatewayOptions = is_array($params['gateway_options'] ?? null) ? $params['gateway_options'] : [];
+        // The `+` union keeps the LEFT operand's keys — so the builder wins on conflict.
+        $gatewayOptions = $builder->gatewayOptionsInput() + $configGatewayOptions;
+
         return new FlowContext(
             amount: $amount,
             idempotencyKey: $effectiveKey ?? '',
@@ -1501,13 +1510,79 @@ class PaymentManager
             cancelUrl: $builder->cancelUrlValue(),
             tenantId: $tenantId,
             metadata: $builder->metadataArray(),
-            gatewayOptions: [],
-            expiresAt: $builder->expiresAt(),
+            gatewayOptions: $gatewayOptions,
+            expiresAt: $this->effectiveExpiresAt($builder, $flowConfig),
             balance: $builder->balanceAmount(),
             balanceDueAt: $builder->balanceDueAt(),
             offSession: is_bool($params['off_session'] ?? null) ? $params['off_session'] : null,
             connect: $connect,
         );
+    }
+
+    /**
+     * The effective auto-void deadline for a hold (v2.1 FIX-A). The builder's
+     * explicit ->expiresIn() ALWAYS wins; when it is unset, a manual-capture
+     * flow (book_pay_later / authorize_capture) that declares a `hold_for`
+     * interval derives the deadline from that interval — so the presets' and
+     * config's documented auto-void works CONFIG-ONLY, without the caller having
+     * to call ->expiresIn(). Non-hold flows (pay_now / deposit_balance / ...)
+     * carry no `hold_for` param, so this returns null for them — byte-identical
+     * to v2.0 (and the derived value only matters for a row the ExpireHeldPayments
+     * status filter would actually sweep).
+     *
+     * @param  array<string, mixed>  $flowConfig
+     */
+    private function effectiveExpiresAt(PendingPaymentBuilder $builder, array $flowConfig): ?\DateTimeInterface
+    {
+        $explicit = $builder->expiresAt();
+
+        if ($explicit !== null) {
+            return $explicit;
+        }
+
+        return $this->deriveHoldForExpiry($flowConfig);
+    }
+
+    /**
+     * Parse a flow's compact `hold_for` interval ('24h', '48h', '90m', '2d',
+     * '30s', or a combination like '1d12h') into an absolute now()+interval
+     * deadline, mirroring how ->expiresIn() applies its parts. Returns null when
+     * the flow declares no `hold_for` (every non-hold flow) or the value is
+     * empty / unparseable — so only a manual-capture hold ever gets a derived
+     * deadline and everything else stays byte-identical.
+     *
+     * @param  array<string, mixed>  $flowConfig
+     */
+    private function deriveHoldForExpiry(array $flowConfig): ?\DateTimeInterface
+    {
+        $params = is_array($flowConfig['params'] ?? null) ? $flowConfig['params'] : [];
+        $holdFor = $params['hold_for'] ?? null;
+
+        if (! is_string($holdFor) || trim($holdFor) === '') {
+            return null;
+        }
+
+        $seconds = 0;
+
+        if (preg_match_all('/(\d+)\s*([dhms])/i', $holdFor, $matches, PREG_SET_ORDER) === 0) {
+            return null;
+        }
+
+        foreach ($matches as $part) {
+            $value = (int) $part[1];
+            $seconds += match (strtolower($part[2])) {
+                'd' => $value * 86400,
+                'h' => $value * 3600,
+                'm' => $value * 60,
+                default => $value,
+            };
+        }
+
+        if ($seconds <= 0) {
+            return null;
+        }
+
+        return CarbonImmutable::now()->addSeconds($seconds)->toDateTimeImmutable();
     }
 
     /**
@@ -1539,7 +1614,7 @@ class PaymentManager
             'amount_refunded' => 0,
             'tenant_id' => $tenantId,
             'metadata' => $builder->metadataArray(),
-            'expires_at' => $builder->expiresAt(),
+            'expires_at' => $this->effectiveExpiresAt($builder, $flowConfig),
             'balance_due' => $builder->balanceAmount()?->minorUnits(),
             'balance_due_at' => $builder->balanceDueAt(),
             // The off-session customer the saved PM will belong to (deposit_balance);

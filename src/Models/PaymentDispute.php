@@ -27,6 +27,8 @@ use Illuminate\Support\Carbon;
  * @property ?Carbon $evidence_due_at
  * @property ?Carbon $opened_at
  * @property ?Carbon $resolved_at
+ * @property ?string $reason
+ * @property ?array<array-key, mixed> $raw
  * @property ?string $event_id
  * @property ?string $tenant_id
  */
@@ -50,6 +52,7 @@ class PaymentDispute extends Model
             'evidence_due_at' => 'datetime',
             'opened_at' => 'datetime',
             'resolved_at' => 'datetime',
+            'raw' => 'array',
         ];
     }
 

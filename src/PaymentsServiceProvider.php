@@ -381,7 +381,7 @@ class PaymentsServiceProvider extends ServiceProvider
 
         $all = [];
 
-        foreach (['customers', 'vault', 'refunds', 'disputes', 'line_items', 'ledger', 'audit', 'payouts', 'fees', 'subscriptions', 'connected_accounts'] as $module) {
+        foreach (array_keys(SchemaFeatures::MODULE_TABLES) as $module) {
             $dir = $base.'/'.$module;
             $this->publishes([$dir => $target], 'payments-'.str_replace('_', '-', $module).'-migrations');
             $all[$dir] = $target;

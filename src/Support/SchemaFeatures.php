@@ -32,9 +32,13 @@ final class SchemaFeatures
     /**
      * module key => backing table name.
      *
+     * The canonical single source of truth for the opt-in module set — the
+     * vendor:publish groups derive their module list from array_keys() of this
+     * const so a new module is registered in exactly one place.
+     *
      * @var array<string, string>
      */
-    private const MODULE_TABLES = [
+    public const MODULE_TABLES = [
         'customers' => 'payment_customers',
         'vault' => 'payment_methods',
         'refunds' => 'payment_refunds',

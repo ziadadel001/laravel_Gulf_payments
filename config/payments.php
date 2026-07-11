@@ -181,6 +181,23 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Disputes
+    |--------------------------------------------------------------------------
+    |
+    | Behavior of the optional disputes module (payments:install --with=disputes).
+    |
+    | 'evidence_reminder_hours' (default 24): how many hours before a dispute's
+    | evidence_due_by the RemindDisputeEvidence sweep flags it as due-soon. Wider
+    | windows warn earlier. Only used when the dispute_reminder cron is scheduled.
+    |
+    */
+
+    'disputes' => [
+        'evidence_reminder_hours' => env('PAYMENTS_DISPUTE_EVIDENCE_REMINDER_HOURS', 24),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Logging
     |--------------------------------------------------------------------------
     |
@@ -352,6 +369,19 @@ return [
     | A flow binds a named orchestration STRATEGY to a gateway plus data-only
     | 'params'. Correctness lives in the strategy class, never in this array.
     | Three flows ship as sensible defaults; apps may rename or duplicate them.
+    |
+    | 'sca' (payment_intent / save_card): the 3D-Secure request policy. 'any'
+    | requests 3DS on every charge (Stripe request_three_d_secure => 'any');
+    | 'required' (or omitted) leaves Stripe's automatic engine to decide. A
+    | config-only 3DS control — no custom gateway needed.
+    |
+    | 'gateway_options' (any flow): a RESERVED per-flow passthrough array of
+    | gateway-specific request fields (e.g. receipt_email, statement_descriptor,
+    | statement_descriptor_suffix, description, payment_method_types; on pay_link:
+    | customer_email, allow_promotion_codes). Its keys are merged verbatim into
+    | the gateway payload with NO translation — bounded and documented-unportable
+    | by design. The facade equivalent is ->withGatewayOptions([...]), which wins
+    | over these config values on a key conflict. See docs for per-flow examples.
     |
     */
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Gulf\Payments\Data\GatewayResponse;
 use Gulf\Payments\Data\Money;
+use Gulf\Payments\Data\NormalizedEvent;
 use Gulf\Payments\Data\RefundDetail;
 use Gulf\Payments\Data\RefundRequest;
 use Gulf\Payments\Enums\PaymentStatus;
@@ -19,6 +20,7 @@ use Gulf\Payments\Flows\PaymentIntentFlow;
 use Gulf\Payments\GatewayManager;
 use Gulf\Payments\Models\Payment;
 use Gulf\Payments\Models\PaymentRefund;
+use Gulf\Payments\Services\RefundSync;
 use Gulf\Payments\Support\SchemaFeatures;
 
 use function Gulf\Payments\Tests\Support\loadPaymentModule;
@@ -184,6 +186,44 @@ it('a second intended refund mints a new key and a new row (the same-amount limi
         ->and($rows[0]->gateway_reference)->not->toBe($rows[1]->gateway_reference);
 });
 
+// --- MF-3: forward-ledger replay guard keyed off idempotency_key -------------
+
+it('MF-3: a replayed refund after a crash before the re_ stamp does not double-count the ledger', function (): void {
+    loadPaymentModule('refunds');
+
+    $uuid = refundCharge('40.00');
+
+    // First attempt: createRefund applied + ledger moved + row stamped.
+    Payments::refunds()->of($uuid)->amount(Money::of('20.00', 'USD'))->idempotencyKey('mf3')->execute();
+
+    $payment = Payment::query()->where('uuid', $uuid)->first();
+    expect($payment->amountRefunded()->minorUnits())->toBe(2000);
+
+    // Simulate a crash BETWEEN createRefund (Stripe applied + ledger moved) and
+    // stampRow (the re_ write): the row-first row is left pending with a NULL
+    // gateway_reference — exactly the state the OLD gateway_reference-keyed
+    // pre-check failed to recognize as an already-completed attempt (so it re-ran
+    // applyForwardLedger → double-count).
+    $row = PaymentRefund::query()->where('payment_id', $payment->id())->first();
+    $row->gateway_reference = null;
+    $row->status = RefundStatus::Pending->value;
+    $row->save();
+
+    $callsBefore = $this->driver->callCount('createRefund');
+
+    // Retry with the SAME key: the MF-3 pre-check keys off the persisted
+    // idempotency_key (not gateway_reference), so it short-circuits BEFORE
+    // re-hitting the gateway or re-moving the ledger.
+    $retry = Payments::refunds()->of($uuid)->amount(Money::of('20.00', 'USD'))->idempotencyKey('mf3')->execute();
+
+    $payment->refresh();
+
+    expect($payment->amountRefunded()->minorUnits())->toBe(2000) // NOT 4000 (exactly once)
+        ->and($retry->status())->toBe(PaymentStatus::PartiallyRefunded)
+        ->and(PaymentRefund::query()->where('payment_id', $payment->id())->count())->toBe(1)
+        ->and($this->driver->callCount('createRefund'))->toBe($callsBefore); // gateway not re-hit
+});
+
 // --- cancel: requires_action only + reversal recompute ----------------------
 
 it('cancel throws a clear RefundException for a non-requires_action refund', function (): void {
@@ -272,6 +312,82 @@ it('reversal on a canceled partial refund decrements only that refund from the l
 
     $payment->refresh();
     expect($payment->amountRefunded()->minorUnits())->toBe(1500)
+        ->and($payment->status())->toBe(PaymentStatus::PartiallyRefunded);
+});
+
+// --- MF-2: cancel racing a refund.updated(canceled) webhook -------------------
+
+it('MF-2: a cancel racing a refund.updated(canceled) webhook decrements amount_refunded exactly once', function (): void {
+    loadPaymentModule('refunds');
+
+    $uuid = refundCharge('100.00');
+
+    // Refund A: a real succeeded partial of 30 (counts, and must SURVIVE the race).
+    Payments::refunds()->of($uuid)->amount(Money::of('30.00', 'USD'))->idempotencyKey('A')->execute();
+
+    // Refund B: a requires_action partial of 40 (counts while pending action).
+    $this->driver->program('createRefund', new RefundDetail(
+        refundReference: 're_B',
+        gatewayReference: 'pi_B',
+        chargeReference: null,
+        amount: Money::of('40.00', 'USD'),
+        status: RefundStatus::RequiresAction,
+        reason: null,
+        failureReason: null,
+        applicationFeeRefund: null,
+        transferReversal: null,
+        connectedAccountId: null,
+    ));
+    Payments::refunds()->of($uuid)->amount(Money::of('40.00', 'USD'))->idempotencyKey('B')->execute();
+
+    $payment = Payment::query()->where('uuid', $uuid)->first();
+    expect($payment->amountRefunded()->minorUnits())->toBe(7000); // 30 + 40
+
+    // Model the race: the refund.updated(canceled) webhook lands DURING the
+    // cancelRefund() network call. The driver's cancelRefund drives the REAL
+    // RefundSync::syncLifecycle (reads the row fresh, decrements the ledger, stamps
+    // the row canceled) BEFORE returning the canceled detail — exactly the window
+    // the finding describes.
+    $this->driver->program('cancelRefund', function (string $ref, ?string $accountId) use ($uuid): RefundDetail {
+        $racedPayment = Payment::query()->where('uuid', $uuid)->first();
+
+        app(RefundSync::class)->syncLifecycle('refmgmt', $racedPayment, new NormalizedEvent(
+            eventId: 'evt_cancel_B',
+            type: 'refund.updated',
+            gatewayReference: 'pi_B',
+            status: PaymentStatus::Refunded,
+            occurredAt: new DateTimeImmutable,
+            raw: ['data' => ['object' => [
+                'id' => 're_B',
+                'amount' => 4000,
+                'currency' => 'usd',
+                'status' => 'canceled',
+            ]]],
+        ));
+
+        return new RefundDetail(
+            refundReference: $ref,
+            gatewayReference: 'pi_B',
+            chargeReference: null,
+            amount: Money::of('40.00', 'USD'),
+            status: RefundStatus::Canceled,
+            reason: null,
+            failureReason: null,
+            applicationFeeRefund: null,
+            transferReversal: null,
+            connectedAccountId: $accountId,
+        );
+    });
+
+    Payments::refunds()->cancel('re_B');
+
+    $payment->refresh();
+
+    // EXACTLY once: the webhook decremented 7000 → 3000; the API cancel re-read the
+    // FRESH (canceled) status and skipped the second decrement. Without MF-2 the
+    // stale in-memory requires_action would decrement again (3000 → clamp 0),
+    // erasing refund A's still-valid 3000 and re-firing a spurious lifecycle event.
+    expect($payment->amountRefunded()->minorUnits())->toBe(3000)
         ->and($payment->status())->toBe(PaymentStatus::PartiallyRefunded);
 });
 

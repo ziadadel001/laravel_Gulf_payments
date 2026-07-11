@@ -1,0 +1,77 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use App\Models\Order;
+use Gulf\Payments\Data\Money;
+use Gulf\Payments\Facades\Payments;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+
+/**
+ * OPT-IN checkout (payment-initiation) controller — the browser touchpoint that
+ * turns "start paying for THIS order" into a single facade call and returns the
+ * gateway-agnostic next action as JSON:
+ *
+ *   { uuid, status, requires_action, client_secret, redirect_url }
+ *
+ * That is exactly the shape the published confirm kit consumes — hand
+ * `client_secret` to Stripe.js (resources/js/stripe-confirm.js) for an SCA/3DS
+ * confirm, or follow `redirect_url` for a hosted page; status polling
+ * (resources/js/confirm.js) takes it from there.
+ *
+ * You own the route, the auth, and — CRITICALLY — where the amount comes from.
+ * This file is a STARTING POINT: bind it to your own order/invoice model and
+ * policy, then delete this comment.
+ *
+ * ┌────────────────────────────────────────────────────────────────────────────┐
+ * │  MONEY SAFETY — READ BEFORE YOU SHIP.                                        │
+ * │                                                                             │
+ * │  The charge amount MUST come from a SERVER-AUTHORITATIVE source you own:     │
+ * │  a persisted Order / Invoice / Booking row, a server-side price book, or a  │
+ * │  signed server-issued payload. NEVER read the amount from the request body, │
+ * │  query string, or a hidden form field. A browser-supplied amount lets       │
+ * │  anyone pay 1 cent for a $100 order. This is not negotiable — the package   │
+ * │  deliberately ships NO always-on "charge whatever the browser posts" route. │
+ * └────────────────────────────────────────────────────────────────────────────┘
+ */
+final class CheckoutController
+{
+    /**
+     * `{order}` is route-model bound to YOUR model (see the paired
+     * routes-stripe-checkout.php fragment). Swap `App\Models\Order` for your own.
+     */
+    public function __invoke(Request $request, Order $order): JsonResponse
+    {
+        // 1. AUTHORIZE. Make sure the caller may pay this order and it is still
+        //    payable. Replace with your Gate/Policy — this is only a reminder.
+        abort_unless($request->user()?->getKey() === $order->user_id, 403);
+        abort_if($order->isPaid(), 409, 'This order is already paid.');
+
+        // 2. SERVER-AUTHORITATIVE AMOUNT. Derived from the persisted order, never
+        //    from the request. `total_minor` is your integer minor-unit column
+        //    (cents / fils); swap in your own column or price lookup.
+        $amount = Money::ofMinor((int) $order->total_minor, $order->currency);
+
+        // 3. INITIATE — one facade call. 'pay_now' is the shipped card flow; use
+        //    'hosted_checkout' for a Stripe-hosted page, 'book_pay_later' for a
+        //    hold, etc. Gateway, params and SCA behaviour are all config-driven,
+        //    so no code changes are needed to switch them.
+        $pending = Payments::flow('pay_now')
+            ->charge($amount)
+            ->for($order)                       // links the ledger row to the order
+            ->idempotencyKey('order-'.$order->getKey())
+            ->execute();
+
+        // 4. RESPOND with the gateway-agnostic next action.
+        return response()->json([
+            'uuid' => $pending->payment()->uuid(),
+            'status' => $pending->status()->value,
+            'requires_action' => $pending->requiresAction(),
+            'client_secret' => $pending->clientSecret(),
+            'redirect_url' => $pending->redirectUrl(),
+        ]);
+    }
+}

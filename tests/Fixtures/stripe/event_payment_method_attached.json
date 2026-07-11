@@ -1,0 +1,14 @@
+{
+    "id": "evt_pm_0000000001",
+    "object": "event",
+    "type": "payment_method.attached",
+    "created": 1700004000,
+    "data": {
+        "object": {
+            "id": "pm_3PaymentMethod00001",
+            "object": "payment_method",
+            "type": "card",
+            "customer": "cus_3Customer000000001"
+        }
+    }
+}

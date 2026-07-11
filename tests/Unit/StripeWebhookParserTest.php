@@ -184,3 +184,56 @@ it('normalizes payout.paid to its own po_ reference (no payment_intent on a payo
         ->and($event->gatewayReference)->toBe('po_3Payout0000000001')
         ->and($event->status)->toBe(PaymentStatus::Processing);
 });
+
+/**
+ * WAVE 5 (money movement): a Transfer object carries no payment_intent — the
+ * parser MUST key it on the transfer's OWN tr_ id (TransferSync side branch),
+ * never dropping it to null. MF-7 pins this round-trip so a regression that
+ * stopped recognizing transfer.* is caught instead of silently 200-ignored.
+ */
+it('normalizes transfer.created to its own tr_ reference (no payment_intent on a transfer)', function () {
+    $payload = stripeFixture('event_transfer_created');
+    $headers = ['Stripe-Signature' => stripeSignature($payload)];
+
+    $event = makeParser()->parse($payload, $headers);
+
+    expect($event)->toBeInstanceOf(NormalizedEvent::class);
+    /** @var NormalizedEvent $event */
+    expect($event->type)->toBe('transfer.created')
+        ->and($event->gatewayReference)->toBe('tr_3Transfer000000001')
+        ->and($event->status)->toBe(PaymentStatus::Processing);
+});
+
+/**
+ * WAVE 2 (customers/vault): a Customer object has no payment_intent — the
+ * parser keys it on its own cus_ id (CustomerSync side branch).
+ */
+it('normalizes customer.created to its own cus_ reference (no payment_intent on a customer)', function () {
+    $payload = stripeFixture('event_customer_created');
+    $headers = ['Stripe-Signature' => stripeSignature($payload)];
+
+    $event = makeParser()->parse($payload, $headers);
+
+    expect($event)->toBeInstanceOf(NormalizedEvent::class);
+    /** @var NormalizedEvent $event */
+    expect($event->type)->toBe('customer.created')
+        ->and($event->gatewayReference)->toBe('cus_3Customer000000001')
+        ->and($event->status)->toBe(PaymentStatus::Processing);
+});
+
+/**
+ * WAVE 2 (customers/vault): a PaymentMethod object has no payment_intent — the
+ * parser keys it on its own pm_ id (VaultSync side branch).
+ */
+it('normalizes payment_method.attached to its own pm_ reference (no payment_intent on a payment method)', function () {
+    $payload = stripeFixture('event_payment_method_attached');
+    $headers = ['Stripe-Signature' => stripeSignature($payload)];
+
+    $event = makeParser()->parse($payload, $headers);
+
+    expect($event)->toBeInstanceOf(NormalizedEvent::class);
+    /** @var NormalizedEvent $event */
+    expect($event->type)->toBe('payment_method.attached')
+        ->and($event->gatewayReference)->toBe('pm_3PaymentMethod00001')
+        ->and($event->status)->toBe(PaymentStatus::Processing);
+});

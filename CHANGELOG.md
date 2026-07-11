@@ -353,7 +353,7 @@ The first stable release: a complete configuration-driven, multi-gateway
 payment orchestration platform for Laravel, with Stripe as gateway #1 — the
 fluent builder, five reference flows, an opt-in universal data model, business
 presets, model traits, a frontend confirm kit, a full diagnostics/scaffolding
-CLI, and a first-class testing fake. 375+ tests.
+CLI, and a first-class testing fake, all backed by a comprehensive test suite.
 
 ### Added
 

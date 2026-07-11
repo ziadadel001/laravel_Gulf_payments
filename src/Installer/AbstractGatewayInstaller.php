@@ -78,6 +78,20 @@ abstract class AbstractGatewayInstaller implements Installable
     }
 
     /**
+     * Publish this gateway's opt-in stubs (controller / route fragments),
+     * honouring each stub's MergeStrategy. Kept out of install() so a team opts
+     * in deliberately (`payments:install --gateway=<key> --stubs`); idempotent via
+     * the per-stub strategies (SkipIfExists never clobbers a parameterized copy,
+     * AppendMarkers never double-appends). A gateway with no stubs is a no-op.
+     */
+    public function publishStubs(InstallContext $ctx, InstallResult $result): void
+    {
+        foreach ($this->stubs() as $stub) {
+            $this->publishStub($ctx, $result, $stub);
+        }
+    }
+
+    /**
      * Publish an opt-in stub, honouring its MergeStrategy. Returns true when a
      * change was made (or would be, under --dry-run).
      */

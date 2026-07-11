@@ -226,7 +226,8 @@ it('createTransfer sends amount/currency/destination/source_transaction/transfer
         'transfer_group' => 'grp_1',
         'metadata' => ['k' => 'v'],
     ])
-        ->and($transfers->lastCreate['opts'])->toBe([]) // platform key, no Stripe-Account header
+        // Deterministic idempotency key (dest:amount:group), no Stripe-Account header.
+        ->and($transfers->lastCreate['opts'])->toBe(['idempotency_key' => 'transfer:acct_seller:2500:grp_1'])
         ->and($response->gatewayReference())->toBe('tr_created');
 });
 
@@ -238,7 +239,8 @@ it('reverseTransfer creates the reversal then re-reads the transfer so the envel
 
     expect($transfers->lastReversal['id'])->toBe('tr_created')
         ->and($transfers->lastReversal['params'])->toBe(['amount' => 1500])
-        ->and($transfers->lastReversal['opts'])->toBe([])
+        // Deterministic key on the reversal (ref:amount); the re-read carries none.
+        ->and($transfers->lastReversal['opts'])->toBe(['idempotency_key' => 'reverse:tr_created:1500'])
         ->and($response->raw()['amount_reversed'])->toBe(1500);
 });
 
@@ -256,14 +258,15 @@ it('listTransfers forwards destination/transfer_group/limit filters', function (
         ->and($response->get('data'))->toHaveCount(1);
 });
 
-it('createPayout sends amount/currency and rides the Stripe-Account header on the platform key (no idempotency key)', function (): void {
+it('createPayout sends amount/currency, a deterministic key, and rides the Stripe-Account header on the platform key', function (): void {
     $payouts = payoutsServiceDouble();
     $gateway = moneyMovementGateway(transfersServiceDouble(), $payouts, applicationFeesServiceDouble());
 
     $response = $gateway->createPayout('acct_seller', Money::ofMinor(9000, 'USD'));
 
     expect($payouts->lastCreate['params'])->toBe(['amount' => 9000, 'currency' => 'usd'])
-        ->and($payouts->lastCreate['opts'])->toBe(['stripe_account' => 'acct_seller'])
+        // Deterministic key (payout:acct:amount) rides ALONGSIDE the account header.
+        ->and($payouts->lastCreate['opts'])->toBe(['idempotency_key' => 'payout:acct_seller:9000', 'stripe_account' => 'acct_seller'])
         ->and($response->gatewayReference())->toBe('po_created');
 });
 
@@ -287,7 +290,8 @@ it('refundApplicationFee is PLATFORM-scoped (createRefund on the fee_, NO Stripe
 
     expect($appFees->lastCreateRefund['id'])->toBe('fee_1')
         ->and($appFees->lastCreateRefund['params'])->toBe(['amount' => 1000])
-        ->and($appFees->lastCreateRefund['opts'])->toBe([]) // platform-scoped: no header
+        // Deterministic key (appfeerefund:fee:amount); platform-scoped: no header.
+        ->and($appFees->lastCreateRefund['opts'])->toBe(['idempotency_key' => 'appfeerefund:fee_1:1000'])
         ->and($response->gatewayReference())->toBe('fr_created')
         ->and($response->raw()['fee'])->toBe('fee_1');
 });
@@ -299,4 +303,37 @@ it('listApplicationFees forwards the charge filter (platform-scoped)', function 
     $response = $gateway->listApplicationFees(new ApplicationFeeQuery(charge: 'ch_9', limit: 7));
 
     expect($response->get('data'))->toBe([]);
+});
+
+it('createTransfer without a transfer_group emits a trailing-empty deterministic key', function (): void {
+    $transfers = transfersServiceDouble();
+    $gateway = moneyMovementGateway($transfers, payoutsServiceDouble(), applicationFeesServiceDouble());
+
+    $gateway->createTransfer(new TransferRequest(
+        amount: Money::ofMinor(2500, 'USD'),
+        currency: 'USD',
+        destinationAccount: 'acct_seller',
+    ));
+
+    expect($transfers->lastCreate['opts'])->toBe(['idempotency_key' => 'transfer:acct_seller:2500:']);
+});
+
+it('reverseTransfer with no amount emits a :full deterministic key', function (): void {
+    $transfers = transfersServiceDouble();
+    $gateway = moneyMovementGateway($transfers, payoutsServiceDouble(), applicationFeesServiceDouble());
+
+    $gateway->reverseTransfer('tr_created');
+
+    expect($transfers->lastReversal['params'])->toBe([])
+        ->and($transfers->lastReversal['opts'])->toBe(['idempotency_key' => 'reverse:tr_created:full']);
+});
+
+it('refundApplicationFee with no amount emits a :full deterministic key', function (): void {
+    $appFees = applicationFeesServiceDouble();
+    $gateway = moneyMovementGateway(transfersServiceDouble(), payoutsServiceDouble(), $appFees);
+
+    $gateway->refundApplicationFee('fee_1');
+
+    expect($appFees->lastCreateRefund['params'])->toBe([])
+        ->and($appFees->lastCreateRefund['opts'])->toBe(['idempotency_key' => 'appfeerefund:fee_1:full']);
 });
