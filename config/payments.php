@@ -483,6 +483,41 @@ return [
         //     ],
         // ],
 
+        // Tap Payments (KNET / mada / GCC cards / Benefit / Apple Pay) — the package's 6th
+        // driver (hosted checkout + real auth-then-capture + card-3DS + refunds + native
+        // idempotency + webhook/return confirmation). Uses the `hosted_checkout` flow (and
+        // `authorize_capture` for auth-then-capture; point a flow block's 'gateway' at 'tap').
+        // Shipped COMMENTED like the tabby/tamara stubs; activated by
+        // `payments:install --gateway=tap`. Environment IS the KEY PREFIX (sk_test_ / sk_live_)
+        // — a SINGLE host either way (https://api.tap.company; Tap has no separate sandbox host).
+        // The SAME secret key both authenticates (Bearer) and signs the webhook `hashstring` —
+        // there is NO separate webhook secret.
+        // 'tap' => [
+        //     'driver' => \Gulf\Payments\Gateways\Tap\TapGateway::class,
+        //     'secret_key' => env('TAP_SECRET_KEY'),         // sk_test_ / sk_live_ — Bearer + hashstring signing
+        //     'base_url' => env('TAP_BASE_URL', 'https://api.tap.company'), // single host (override only for a proxy/mock)
+        //     'merchant_id' => env('TAP_MERCHANT_ID'),       // OPTIONAL — marketplace/sub-merchant only
+        //     'lang_code' => env('TAP_LANG_CODE', 'en'),     // hosted-page language (en|ar)
+        //     // Currency allow-list — CONFIG DATA, not code (KNET<->KWD, mada<->SAR locks are
+        //     // gated here + the src_all default; confirm your Tap account's enabled currencies).
+        //     'currencies' => ['KWD', 'SAR', 'AED', 'BHD', 'OMR', 'QAR', 'EGP', 'USD'],
+        //     'timeout' => env('TAP_TIMEOUT', 30),
+        //     // One-time zero-code defaults: the /v2/charges body needs a customer phone +
+        //     // source the package's FlowContext does not carry. Fill these ONCE; override
+        //     // per-charge via ->withGatewayOptions([...]).
+        //     'defaults' => [
+        //         'customer_email' => env('TAP_DEFAULT_CUSTOMER_EMAIL'), // syntactically valid fallback email
+        //         'customer_phone' => ['country_code' => 965, 'number' => 50000000], // fallback phone
+        //         'source_id' => 'src_all',        // src_all (all methods) | src_card | src_kw.knet | src_sa.mada | ...
+        //         'three_d_secure' => true,        // card 3DS on the hosted page
+        //         'description' => 'Order payment',
+        //         'lang' => 'en',
+        //         'post_url' => null,              // null => url({webhooks.prefix}/tap)
+        //         // Authorize-flow hold fallback (auto-VOID/CAPTURE if never acted on):
+        //         'auto' => ['type' => 'VOID', 'time' => 168], // hours, 1–168
+        //     ],
+        // ],
+
     ],
 
     /*

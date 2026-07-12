@@ -5,6 +5,64 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] — 2026-07-12
+
+**Tap Payments — the package's SIXTH gateway (KNET / mada / GCC cards / Benefit / Apple Pay).**
+A hosted-page-first **card** PSP with **real auth-then-capture**, genuine card **3-D Secure**,
+a native **24h idempotency** window, and both webhook + browser-return confirmation. The
+cleanest additive driver so far: **zero shared-code changes**. The frozen `GatewayDriver`
+contract, `NormalizedEvent`, `PaymentStateMachine`, `PaymentTransitioner`, and the
+`WebhookController` ingress are all **byte-identical**; **zero new Composer dependencies**
+(the driver rides `Concerns\SendsHttpRequests`, no SDK). Every existing gateway behaves
+identically — a non-Tap install never loads a line of Tap.
+
+### Added — the Tap driver (`src/Gateways/Tap/`)
+
+- **`TapGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`) — hosted
+  checkout (`POST /v2/charges`, `source.id: src_all` → `transaction.url` redirect), real
+  authorize (`POST /v2/authorize` → `auth_…`), **capture-on-authorize** (there is NO
+  `/capture` route — `POST /v2/charges` with `source.id = auth_…` THEN a required
+  `GET /v2/authorize/{id}` for the CUMULATIVE captured total), void
+  (`POST /v2/authorize/{id}/void`), refund (`POST /v2/refunds`, INCREMENT), retrieve
+  (prefix-branch `chg_`/`auth_`), and a retrieve-based browser return (the gateway-side
+  `tap_id` on the query — **no `PaymentRepository` coupling**).
+- **`TapHashstring`** — the make-or-break webhook verify: **HMAC-SHA256 (hex)** over an
+  ordered `x_<name>`-labelled field concatenation with a **per-currency decimal-formatted
+  amount** (the trap: `x_amount3.000` KWD vs `x_amount2.00` SAR, float-free via brick; the
+  empty `x_gateway_reference` label is retained), `hash_equals` — signed with the SAME
+  `sk_…` key that authenticates (no separate webhook secret).
+- **`TapWebhookParser`** — fail-closed on an empty secret FIRST, then case-insensitive
+  `hashstring` header verify, then normalize; a refund object normalizes to its parent
+  `charge_id` (Paymob-style); `INITIATED` → 200-ignore; a fixed-sentinel `EventDedup` key
+  (status + cumulative-amount component) so the webhook + retrieve-based return collapse
+  onto ONE dedupe slot; `alternateReferences` always `[]`.
+- **`TapConfig` / `TapStatusMapper` / `TapErrorMapper`** — the immutable config VO (single
+  host, key-prefix environment, currency allow-list, zero-code `defaults`), the LOUD
+  UPPERCASE status table (`UnmappedGatewayStatus` on the unknown; `UNKNOWN`/`INITIATED`
+  never guessed), and the 4xx → package-exception split (`void_authorize_not_found` /
+  `refund_precondition` / config-vs-decline).
+- **`TapServiceProvider`** (config-gated, standalone) + **`TapInstaller`** (`payments:install
+  --gateway=tap`, zero composer requires, the `TAP_*` env keys, the opt-in
+  `stubs/tap/TapReturnController.php.stub` + route) + **`docs/gateways/tap.md`**.
+
+### Capabilities (honest `supports()`)
+
+- **True:** `HostedCheckout`, `Authorize`, `Capture`, `PartialCapture`, `Void`, `Refund`,
+  `PartialRefund`, `ThreeDSecure` (real card 3DS), `NativeIdempotency` (real 24h
+  `reference.idempotent` window), `Webhooks`.
+- **False (loud):** `CreateIntent` (no PaymentIntent model — boot-rejects `pay_now`), and
+  `ManageCustomers` / `OffSession` / `SetupIntent` — **DEFERRED**: Tap genuinely has a vault
+  (`cus_`/`tok_`/`card_`/`save_card`/`payment_agreement`), but it does not fit the
+  Stripe-vault-shaped `ManagesCustomers` interface, so it is deferred to a Tap-native wave
+  rather than forced into dishonest throws (boot-rejects `save_card`).
+
+### Changed — the sanctioned additive wiring (mirrors the v2.2–v2.5 per-gateway pattern)
+
+- `config/payments.php` — a shipped-COMMENTED `gateways.tap` block.
+- `src/PaymentsServiceProvider.php` — the sixth config-gated provider guard + the
+  unconditional `TapInstaller` registration.
+- `README.md` — the gateway-matrix row + a Tap section; the gateway count bumped to SIX.
+
 ## [2.6.0] — 2026-07-12
 
 **Completeness pass — docs, catalog, and hygiene.** A whole-package audit for any remaining

@@ -1,0 +1,21 @@
+use App\Http\Controllers\Payments\TapReturnController;
+use Illuminate\Support\Facades\Route;
+
+/*
+ * OPT-IN Tap RETURN (browser redirect) route published by
+ * `php artisan payments:install --gateway=tap --stubs`.
+ *
+ * gulf/payments can answer the return itself at
+ * GET /payments/webhook/tap/return (enable
+ * config('payments.webhooks.return_url_enabled')). Keep this fragment only if you
+ * published the opt-in TapReturnController to render your own success / pending
+ * page. Point your Tap redirect.url at this URI (Tap appends ?tap_id=...).
+ *
+ * Note: Tap's POST webhook (/payments/webhook/tap) stays authoritative for payment
+ * status — this GET route is UX only, and its integrity signal is a server-side
+ * GET /v2/charges|/v2/authorize/{tap_id} retrieve (the redirect itself is unsigned;
+ * the tap_id is the gateway-side id on the query, not recovered from your ledger).
+ */
+Route::get('payments/return/tap', TapReturnController::class)
+    ->middleware('web')
+    ->name('payments.return.tap');

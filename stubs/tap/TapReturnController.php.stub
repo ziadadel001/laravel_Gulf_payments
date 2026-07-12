@@ -1,0 +1,53 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use Gulf\Payments\Facades\Payments;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+/**
+ * OPT-IN Tap RETURN (browser redirect) controller published by
+ * `php artisan payments:install --gateway=tap --stubs`.
+ *
+ * Tap's server-to-server webhook (POST /payments/webhook/tap) is the AUTHORITATIVE
+ * source of payment status; this browser redirect is UX only.
+ *
+ * The return redirect is UNSIGNED — Tap appends only `?tap_id=...` (the chg_ or
+ * auth_ id) to your redirect.url. So parseReturn() performs a SERVER-SIDE retrieve
+ * (GET /v2/charges/{tap_id} or /v2/authorize/{tap_id}) to authoritatively confirm
+ * the status before trusting the redirect (the tap_id is the gateway-side id, so no
+ * ledger lookup is needed). The recommended web-app wiring points your Tap
+ * redirect.url at THIS controller, which:
+ *   1. hands the query to the driver, which retrieves + confirms the payment (a
+ *      forged/unknown id throws WebhookSignatureException => 400; an absent tap_id
+ *      yields null => treated as pending — never trusted),
+ *   2. then sends the customer to your own success / pending page.
+ *
+ * A headless app can instead point the redirect.url straight at the package's own
+ * GET /payments/webhook/tap/return route (enabled via
+ * config('payments.webhooks.return_url_enabled')), which answers a bare 200.
+ *
+ * Delete this file if you do not need a custom return page.
+ */
+final class TapReturnController
+{
+    public function __invoke(Request $request): RedirectResponse
+    {
+        $driver = Payments::gateway('tap');
+
+        // Reads ?tap_id=... and performs the server-side GET /v2/charges|/v2/authorize
+        // confirmation, then normalizes (collapsing onto the webhook's dedupe slot).
+        $event = $driver->parseReturn($request->query(), $request->headers->all());
+
+        // The webhook remains authoritative; this is UX. Route the customer to the
+        // right page based on the confirmed status. Adjust to your app.
+        if ($event !== null && $event->status->isSuccessful()) {
+            return redirect()->route('checkout.success');
+        }
+
+        return redirect()->route('checkout.pending');
+    }
+}

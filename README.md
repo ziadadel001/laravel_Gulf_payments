@@ -25,8 +25,9 @@ project that never selects Stripe never drags `stripe/stripe-php` into its
 with everything left at its default the package runs on 2 tables and makes
 zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is #2,
 **MyFatoorah (Kuwait / GCC / MENA)** is #3, **Tabby (BNPL — KSA / UAE / Kuwait)** is #4,
-and **Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5 — the proof the
-config-driven architecture generalizes (see [Gateways](#gateways)).
+**Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5, and **Tap (KNET / mada /
+GCC cards / Apple Pay)** is #6 — the proof the config-driven architecture generalizes
+(see [Gateways](#gateways)).
 
 ## Zero-code Stripe in 5 minutes
 
@@ -1183,6 +1184,7 @@ gateway never touches the frozen `GatewayDriver` contract.
 | **MyFatoorah** | Kuwait / KSA / UAE / Qatar / Bahrain / Oman / Jordan / Egypt | `hosted_checkout` (v2 `SendPayment` → hosted invoice redirect; KNET, mada, cards, Apple Pay) | refund (full + partial + repeated partial) | Webhook V2 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md) |
 | **Tabby** | KSA / UAE / Kuwait | `hosted_checkout` (BNPL pay-in-4 → hosted-page redirect; auth lands `RequiresCapture`) | capture (full + partial, on fulfillment) / void (close) / refund (post-close) | Webhook — static shared-secret header (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tabby.md`](docs/gateways/tabby.md) |
 | **Tamara** | KSA / UAE / Bahrain / Kuwait / Oman | `hosted_checkout` (BNPL → hosted-page redirect; `order_approved` → a **webhook-driven authorise** seam → `RequiresCapture`) | capture (full + partial) / void (cancel) / refund (post-capture) | Webhook — hand-rolled HS256 JWT (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tamara.md`](docs/gateways/tamara.md) |
+| **Tap** | Kuwait / KSA / UAE / Bahrain / Oman / Qatar / Egypt | `hosted_checkout` **and** `authorize_capture` (KNET / mada / GCC cards / Apple Pay → hosted-page redirect; real card 3DS) | capture (full + partial, via charge-on-authorize) / void / refund (full + partial) | Webhook — `hashstring` HMAC-SHA256 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tap.md`](docs/gateways/tap.md) |
 
 ### Paymob (Egypt / MENA)
 
@@ -1372,6 +1374,57 @@ the sync primitive), saved cards, connect — is disclaimed **loudly** via `supp
 boot-time `ConfigValidator` failure. The authorise seam, the single additive state-machine
 edge, the capture-cumulative/refund-increment asymmetry, and the sandbox-verify Open
 Decisions are in [`docs/gateways/tamara.md`](docs/gateways/tamara.md).
+
+### Tap (KNET / mada / GCC cards / Apple Pay)
+
+Tap is the package's **sixth** real gateway (v2.7.0) — the cleanest additive card PSP so
+far: a hosted-page-first **card** gateway with **real auth-then-capture**, genuine card
+**3-D Secure**, a native **24h idempotency** window, and both webhook + browser-return
+confirmation. Like the other regional drivers it is **additive and zero-new-dependency**
+(it rides the shared HTTP seam), so the Stripe path stays byte-identical — and it needed
+**zero shared-code changes** (the frozen contract, `NormalizedEvent`, and the ingress are
+all untouched).
+
+```bash
+php artisan payments:install --gateway=tap   # writes the TAP_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.tap block, then:
+'flows' => [
+    'pay_link_tap' => ['gateway' => 'tap', 'strategy' => 'hosted_checkout', 'params' => ['mode' => 'payment']],
+    'pay_auth_tap' => ['gateway' => 'tap', 'strategy' => 'authorize_capture', 'params' => ['capture' => 'manual']],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_tap')
+    ->charge(Money::of('3.000', 'KWD'))   // MAJOR-unit decimals (KWD is 3-decimal)
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the Tap hosted card page (transaction.url)
+```
+
+The lifecycle is `hosted_checkout` → `CAPTURED` webhook lands **`Succeeded`** (or
+`authorize_capture` → `AUTHORIZED` webhook lands **`RequiresCapture`** → `Payments::capture()`
+→ `Succeeded`) → `Payments::void()` (cancel) / `Payments::refund()` (post-capture). **Capture
+has no `/capture` route** — it is a **charge-on-authorize** (`POST /v2/charges` with
+`source.id = auth_…`) followed by a required `GET /v2/authorize/{id}` for the cumulative.
+Webhook verification is the **`hashstring`** — an **HMAC-SHA256 (hex)** over an ordered
+`x_<name>`-labelled field concatenation with a **per-currency decimal-formatted amount**,
+signed with the SAME `sk_…` key that bearers every call (there is **no separate webhook
+secret**; an empty secret fails **closed**). Environment IS the key prefix (`sk_test_` /
+`sk_live_`) on a **single host**. The unsigned browser return is confirmed by a server-side
+`GET /v2/charges|/v2/authorize/{tap_id}` retrieve (the `tap_id` is the gateway-side id on
+the query — **no ledger coupling**), collapsing onto the webhook's one dedupe slot. The
+ledger is **single-axis per flow** (`chg_` / `auth_`, never re-keyed). `NativeIdempotency`
+(a real 24h `reference.idempotent` window) and `ThreeDSecure` (real card 3DS) are honestly
+**true**; everything Tap does not do — `payment_intent` (**CreateIntent**), and the Tap
+vault (`cus_`/`card_`/`save_card` → **ManageCustomers/OffSession/SetupIntent**, DEFERRED to
+a Tap-native wave rather than force-fit onto the Stripe-vault interface) — is disclaimed
+**loudly** via `supports()` + a boot-time `ConfigValidator` failure. The `hashstring`
+amount-format trap, the capture-on-authorize wrinkle, the 3-tier zero-code, and the
+sandbox-verify Open Decisions are in [`docs/gateways/tap.md`](docs/gateways/tap.md).
 
 ## Architecture
 

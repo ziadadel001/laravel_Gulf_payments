@@ -36,6 +36,8 @@ use Gulf\Payments\Gateways\Tabby\TabbyInstaller;
 use Gulf\Payments\Gateways\Tabby\TabbyServiceProvider;
 use Gulf\Payments\Gateways\Tamara\TamaraInstaller;
 use Gulf\Payments\Gateways\Tamara\TamaraServiceProvider;
+use Gulf\Payments\Gateways\Tap\TapInstaller;
+use Gulf\Payments\Gateways\Tap\TapServiceProvider;
 use Gulf\Payments\Installer\Console\InstallCommand;
 use Gulf\Payments\Installer\GatewayInstallerRegistry;
 use Gulf\Payments\Repositories\EloquentPaymentRepository;
@@ -304,6 +306,14 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.tamara') !== null) {
             $this->app->register(TamaraServiceProvider::class);
         }
+
+        // v2.7.0 (Tap): the standalone Tap provider (its own config VO +
+        // hashstring/parser/mapper/driver bindings), registered ONLY when the additive
+        // tap gateway block is present — mirroring the Stripe/Paymob/MyFatoorah/Tabby/
+        // Tamara guards exactly, so a Stripe-only (or any non-Tap) install is byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.tap') !== null) {
+            $this->app->register(TapServiceProvider::class);
+        }
     }
 
     /**
@@ -343,6 +353,13 @@ class PaymentsServiceProvider extends ServiceProvider
             // before the commented gateway block is uncommented (no runtime driver
             // dependency).
             $registry->register($app->make(TamaraInstaller::class));
+
+            // v2.7.0 (Tap): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=tap` writes the TAP_* env keys + prints the
+            // webhook post.url / single-sk_-key / single-host / test-card / return-route
+            // setup notes before the commented gateway block is uncommented (no runtime
+            // driver dependency).
+            $registry->register($app->make(TapInstaller::class));
 
             return $registry;
         });
