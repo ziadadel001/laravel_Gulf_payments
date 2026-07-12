@@ -1,0 +1,22 @@
+use App\Http\Controllers\Payments\PayTabsReturnController;
+use Illuminate\Support\Facades\Route;
+
+/*
+ * OPT-IN PayTabs RETURN (browser redirect) route published by
+ * `php artisan payments:install --gateway=paytabs --stubs`.
+ *
+ * PayTabs POSTs the customer's browser back to your `return` URL (form-encoded,
+ * camelCase fields incl. `signature`). Point your PayTabs `return` URL at THIS URI.
+ * The controller 302-forwards every posted field verbatim to the package's own
+ * GET /payments/webhook/paytabs/return route (enable
+ * config('payments.webhooks.return_url_enabled')), which verifies the
+ * sorted-querystring signature and retrieve-confirms the payment.
+ *
+ * The route uses the `api` middleware group so it is CSRF-EXEMPT — PayTabs POSTs
+ * cross-site with no CSRF token, and this is a stateless redirect forwarder. The
+ * package's POST /payments/webhook/paytabs callback stays AUTHORITATIVE for payment
+ * status; this return is a belt-and-braces confirmation.
+ */
+Route::post('payments/return/paytabs', PayTabsReturnController::class)
+    ->middleware('api')
+    ->name('payments.return.paytabs');

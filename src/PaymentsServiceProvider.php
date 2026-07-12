@@ -30,6 +30,8 @@ use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahInstaller;
 use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahServiceProvider;
 use Gulf\Payments\Gateways\Paymob\PaymobInstaller;
 use Gulf\Payments\Gateways\Paymob\PaymobServiceProvider;
+use Gulf\Payments\Gateways\PayTabs\PayTabsInstaller;
+use Gulf\Payments\Gateways\PayTabs\PayTabsServiceProvider;
 use Gulf\Payments\Gateways\Stripe\StripeInstaller;
 use Gulf\Payments\Gateways\Stripe\StripeServiceProvider;
 use Gulf\Payments\Gateways\Tabby\TabbyInstaller;
@@ -314,6 +316,15 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.tap') !== null) {
             $this->app->register(TapServiceProvider::class);
         }
+
+        // v2.8.0 (PayTabs): the standalone PayTabs provider (its own config VO +
+        // signature/parser/mapper/driver bindings), registered ONLY when the additive
+        // paytabs gateway block is present — mirroring the Stripe/Paymob/MyFatoorah/Tabby/
+        // Tamara/Tap guards exactly, so a Stripe-only (or any non-PayTabs) install is
+        // byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.paytabs') !== null) {
+            $this->app->register(PayTabsServiceProvider::class);
+        }
     }
 
     /**
@@ -360,6 +371,13 @@ class PaymentsServiceProvider extends ServiceProvider
             // setup notes before the commented gateway block is uncommented (no runtime
             // driver dependency).
             $registry->register($app->make(TapInstaller::class));
+
+            // v2.8.0 (PayTabs): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=paytabs` writes the PAYTABS_* env keys + prints
+            // the region-host / raw-auth / dual-scheme-verify / HTTPS-callback / return-
+            // route setup notes before the commented gateway block is uncommented (no
+            // runtime driver dependency).
+            $registry->register($app->make(PayTabsInstaller::class));
 
             return $registry;
         });

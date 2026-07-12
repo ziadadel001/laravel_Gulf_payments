@@ -5,6 +5,74 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] — 2026-07-12
+
+**PayTabs — the package's SEVENTH gateway (mada / cards / KNET / GCC + MENA — KSA / UAE /
+Egypt / Oman / Jordan / Global).** The RICHEST regional PSP so far: real hosted checkout AND a
+real dedicated auth → capture (partial) → void → refund family, all on ONE endpoint
+(`POST {region}/payment/request`) with a switching `tran_type` — so BOTH the `hosted_checkout`
+flow AND the `authorize_capture` flow light up **config-only**. The frozen `GatewayDriver`
+contract, `NormalizedEvent`, `PaymentStateMachine`, `PaymentTransitioner`, and the
+`WebhookController` ingress are all **byte-identical**; **zero new Composer dependencies** (the
+driver rides `Concerns\SendsHttpRequests`, no SDK). Every existing gateway behaves identically —
+a non-PayTabs install never loads a line of PayTabs.
+
+### Added — the PayTabs driver (`src/Gateways/PayTabs/`)
+
+- **`PayTabsGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`) —
+  hosted checkout (`POST /payment/request` `tran_type:'sale'` → `redirect_url`), real authorize
+  (`tran_type:'auth'`), a dedicated Direct **capture** (`tran_type:'capture'` + a REQUIRED
+  follow-up `POST /payment/query` for the CUMULATIVE captured total), void (`tran_type:'void'`),
+  refund (`tran_type:'refund'`, INCREMENT), retrieve (`POST /payment/query`), and a
+  **signed + retrieve-confirmed** browser return (the gateway-side `tranRef` on the query —
+  **no `PaymentRepository` coupling**). Auth is the **RAW Server Key** in the `authorization`
+  header (NOT Bearer — `withHeaders`, never `withToken`) + `profile_id` in every body; the
+  region **base_url is REQUIRED with no default** (fail-fast pre-HTTP listing the region hosts).
+- **`PayTabsSignature`** — the make-or-break: ONE HMAC-SHA256 (hex, `hash_equals`) with **TWO
+  channel-routed pre-images** (the Paymob analogue) — the callback/IPN hashes the **entire raw
+  body** vs the `Signature` header (never a decode/re-encode round-trip); the return hashes a
+  **rebuilt, sorted query string** vs the `signature` field (drop `signature` → `array_filter`
+  the empties incl. the string `'0'` → `ksort` → `http_build_query`, quirks reproduced verbatim
+  from PayTabs' own PHP). Signed with the SAME Server Key that authenticates — no separate
+  webhook secret.
+- **`PayTabsWebhookParser`** — fail-closed on an empty server key FIRST on BOTH channels; a
+  capture-child IPN → **200-ignore** (the premature-Succeeded hazard); a refund-child normalizes
+  to its parent `tran_ref` with `amountRefunded = null` (the Tap F1 posture — the ABSOLUTE
+  overlay would regress the cumulative); a void-child → Canceled; a fixed-sentinel `EventDedup`
+  key (status + cumulative-amount / child-`tran_ref` component) so the webhook + retrieve-confirmed
+  return collapse onto ONE dedupe slot; `alternateReferences` always `[]`.
+- **`PayTabsConfig` / `PayTabsStatusMapper` / `PayTabsErrorMapper`** — the immutable config VO
+  (region-scoped `profile_id`/`server_key`, the no-default `base_url`, the currency allow-list,
+  zero-code `defaults`; NO `webhookSecret` — both schemes sign with the Server Key), the LOUD
+  `(response_status × tran_type)` table (`UnmappedGatewayStatus` on the unknown; `A` is
+  polysemous), and the 4xx → package-exception split PLUS the **200-body `E`/`D` Direct-op decline
+  trap** (`declineFromResult`).
+- **`PayTabsServiceProvider`** (config-gated, standalone) + **`PayTabsInstaller`**
+  (`payments:install --gateway=paytabs`, zero composer requires, the `PAYTABS_*` env keys, the
+  opt-in **POST-forwarding** `stubs/paytabs/PayTabsReturnController.php.stub` + route) +
+  **`docs/gateways/paytabs.md`**.
+
+### Capabilities (honest `supports()`)
+
+- **Supported ✅:** `HostedCheckout`, `Authorize`, `Capture`/`PartialCapture`, `Void`,
+  `Refund`/`PartialRefund`, `ThreeDSecure` (real card 3DS folded into the hosted page),
+  `Webhooks`, and the `SupportsReturnConfirmation` side-interface.
+- **Disclaimed ❌ (LOUD — `supports()` + `AbstractGateway`'s gate + a boot-time
+  `ConfigValidator` failure):** `CreateIntent` (no PaymentIntent/`client_secret`);
+  `ManageCustomers` / `OffSession` / `SetupIntent` (a bare card-token model, not a
+  Stripe-vault-shaped customer vault; MIT is profile-gated); `NativeIdempotency` (no documented
+  key — the package ledger is the sole guarantee). `pay_now`/`payment_intent` and
+  `save_card`/`subscription`/`deposit_balance` wired to `paytabs` fail at boot.
+
+### Changed — the sanctioned additive wiring (no semantic core change)
+
+- `config/payments.php` gains a shipped-COMMENTED `gateways.paytabs` block (the tabby/tamara/tap
+  pattern).
+- `PaymentsServiceProvider` gains the SEVENTH config-gated `registerGatewayProviders()` guard
+  (mirroring the six existing guards exactly — a non-PayTabs install is byte-identical) and the
+  UNCONDITIONAL `PayTabsInstaller` registration.
+- `README.md` (gateway matrix + a PayTabs section; gateway count → seven).
+
 ## [2.7.1] — 2026-07-12
 
 ### Changed — package metadata (no code change)

@@ -25,9 +25,9 @@ project that never selects Stripe never drags `stripe/stripe-php` into its
 with everything left at its default the package runs on 2 tables and makes
 zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is #2,
 **MyFatoorah (Kuwait / GCC / MENA)** is #3, **Tabby (BNPL — KSA / UAE / Kuwait)** is #4,
-**Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5, and **Tap (KNET / mada /
-GCC cards / Apple Pay)** is #6 — the proof the config-driven architecture generalizes
-(see [Gateways](#gateways)).
+**Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5, **Tap (KNET / mada /
+GCC cards / Apple Pay)** is #6, and **PayTabs (mada / cards — KSA / UAE / Egypt / GCC)**
+is #7 — the proof the config-driven architecture generalizes (see [Gateways](#gateways)).
 
 ## Zero-code Stripe in 5 minutes
 
@@ -1174,7 +1174,7 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 
 ## Gateways
 
-Six real drivers ship today; each is one driver class + one config block. Adding a
+Seven real drivers ship today; each is one driver class + one config block. Adding a
 gateway never touches the frozen `GatewayDriver` contract.
 
 | Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
@@ -1185,6 +1185,7 @@ gateway never touches the frozen `GatewayDriver` contract.
 | **Tabby** | KSA / UAE / Kuwait | `hosted_checkout` (BNPL pay-in-4 → hosted-page redirect; auth lands `RequiresCapture`) | capture (full + partial, on fulfillment) / void (close) / refund (post-close) | Webhook — static shared-secret header (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tabby.md`](docs/gateways/tabby.md) |
 | **Tamara** | KSA / UAE / Bahrain / Kuwait / Oman | `hosted_checkout` (BNPL → hosted-page redirect; `order_approved` → a **webhook-driven authorise** seam → `RequiresCapture`) | capture (full + partial) / void (cancel) / refund (post-capture) | Webhook — hand-rolled HS256 JWT (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tamara.md`](docs/gateways/tamara.md) |
 | **Tap** | Kuwait / KSA / UAE / Bahrain / Oman / Qatar / Egypt | `hosted_checkout` **and** `authorize_capture` (KNET / mada / GCC cards / Apple Pay → hosted-page redirect; real card 3DS) | capture (full + partial, via charge-on-authorize) / void / refund (full + partial) | Webhook — `hashstring` HMAC-SHA256 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tap.md`](docs/gateways/tap.md) |
+| **PayTabs** | KSA / UAE / Egypt / Oman / Jordan / Global | `hosted_checkout` **and** `authorize_capture` (mada / cards / KNET → hosted-page redirect; real card 3DS) | capture (full + partial) / void / refund (full + partial) — one endpoint, switching `tran_type` | Webhook — raw-body HMAC-SHA256 (authoritative) **+** signed, retrieve-confirmed browser return | [`docs/gateways/paytabs.md`](docs/gateways/paytabs.md) |
 
 ### Install one gateway, several, or all — and what each needs
 
@@ -1468,6 +1469,61 @@ a Tap-native wave rather than force-fit onto the Stripe-vault interface) — is 
 **loudly** via `supports()` + a boot-time `ConfigValidator` failure. The `hashstring`
 amount-format trap, the capture-on-authorize wrinkle, the 3-tier zero-code, and the
 sandbox-verify Open Decisions are in [`docs/gateways/tap.md`](docs/gateways/tap.md).
+
+### PayTabs (mada / cards — KSA / UAE / Egypt / GCC)
+
+PayTabs is the package's **seventh** real gateway (v2.8.0) — the **richest** regional PSP so
+far: a hosted-page-first **card** gateway with real hosted checkout AND a real dedicated
+auth → capture (partial) → void → refund family, all on ONE endpoint
+(`POST {region}/payment/request`) with a switching `tran_type`. Like the other regional
+drivers it is **additive and zero-new-dependency** (it rides the shared HTTP seam), so the
+Stripe path stays byte-identical — and it needed **zero shared-code changes** (the frozen
+contract, `NormalizedEvent`, and the ingress are all untouched).
+
+```bash
+php artisan payments:install --gateway=paytabs   # writes the PAYTABS_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.paytabs block, then:
+'flows' => [
+    'pay_link_paytabs' => ['gateway' => 'paytabs', 'strategy' => 'hosted_checkout', 'params' => ['mode' => 'payment']],
+    'pay_auth_paytabs' => ['gateway' => 'paytabs', 'strategy' => 'authorize_capture', 'params' => ['capture' => 'manual']],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_paytabs')
+    ->charge(Money::of('200.00', 'SAR'))   // MAJOR-unit decimals (never minor)
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the PayTabs hosted card page (redirect_url)
+```
+
+The lifecycle is `hosted_checkout` → the sale callback lands **`Succeeded`** (or
+`authorize_capture` → the auth callback lands **`RequiresCapture`** → `Payments::capture()`
+→ `Succeeded`) → `Payments::void()` (un-captured holds) / `Payments::refund()` (post-capture).
+Every money movement is `POST /payment/request` with a switching `tran_type`
+(`sale`/`auth`/`capture`/`void`/`refund`); **capture** does a required follow-up
+`POST /payment/query` for the **cumulative** captured total (the ledger overlays it — contrast
+`refund()`, which returns the increment). The make-or-break is the **TWO HMAC-SHA256 schemes**
+(one algorithm, two pre-images): the callback/IPN hashes the **entire raw body** vs the
+`Signature` header; the browser return hashes a **rebuilt, sorted query string** vs the
+`signature` field (drop-empties + ksort + http_build_query, quirks verbatim). Auth is the
+**RAW Server Key** in the `authorization` header (NOT Bearer) + `profile_id` in every body; the
+SAME Server Key signs BOTH channels (no separate webhook secret; an empty key fails **closed**
+on both). The region **base_url is REQUIRED (no default)** — the profile_id + Server Key are
+region-scoped and a mismatch surfaces as PayTabs' "(E): Authentication failed". PayTabs POSTs
+the browser return, so the opt-in stub 302-forwards it to the package's GET return route, which
+verifies the signature THEN retrieve-confirms via `POST /payment/query`, collapsing onto the
+webhook's one dedupe slot. The ledger is **single-axis** (`tran_ref`, never re-keyed).
+`ThreeDSecure` (real card 3DS) is honestly **true**; everything PayTabs does not do —
+`payment_intent` (**CreateIntent**), the bare card-token model (**ManageCustomers / OffSession /
+SetupIntent**, disclaimed rather than force-fit onto the Stripe-vault interface), and
+**NativeIdempotency** (no documented key) — is disclaimed **loudly** via `supports()` + a
+boot-time `ConfigValidator` failure. The two-scheme verification, the capture-cumulative /
+refund-increment asymmetry, the 3-tier zero-code, and the sandbox-verify Open Decisions are in
+[`docs/gateways/paytabs.md`](docs/gateways/paytabs.md).
 
 ## Architecture
 

@@ -1,0 +1,53 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+/**
+ * OPT-IN PayTabs RETURN (browser redirect) controller published by
+ * `php artisan payments:install --gateway=paytabs --stubs`.
+ *
+ * PayTabs' server-to-server callback/IPN (POST /payments/webhook/paytabs) is the
+ * AUTHORITATIVE source of payment status; this browser return is a belt-and-braces
+ * confirmation.
+ *
+ * ── Why a POST-forwarding stub? ───────────────────────────────────────────────
+ * Unlike Tap / MyFatoorah (which append a signed GET query), PayTabs **POSTs** the
+ * browser back to your `return` URL (application/x-www-form-urlencoded, camelCase
+ * fields incl. `signature`). The package's own return ingress is a GET route
+ * (GET /payments/webhook/paytabs/return reading the query string), so this
+ * controller bridges the two: it 302-forwards EVERY posted field VERBATIM as a
+ * query string to that package route, which verifies the sorted-querystring
+ * signature and then retrieve-confirms the payment (collapsing onto the webhook's
+ * one dedupe slot).
+ *
+ * This forwarding is LOSSLESS for the signature because PayTabs' return signature
+ * is computed over the field KEY/VALUE PAIRS (drop `signature`, array_filter the
+ * empties, ksort, http_build_query), NOT over the transport bytes — so
+ * form-POST → query-string round-trips identically.
+ *
+ * IMPORTANT: the signature is verified inside the driver's parseReturn(); this
+ * controller must NOT filter, rename, or re-order fields.
+ *
+ * The route is deliberately CSRF-exempt (PayTabs POSTs cross-site with no CSRF
+ * token) — see routes-paytabs-return.php.stub.
+ *
+ * Delete this file (and the route fragment) if you point PayTabs' `return` URL at
+ * your own page instead.
+ */
+final class PayTabsReturnController
+{
+    public function __invoke(Request $request): RedirectResponse
+    {
+        $prefix = trim((string) config('payments.webhooks.prefix', 'payments/webhook'), '/');
+
+        // Forward every posted field verbatim to the package's GET return route.
+        return redirect()->to(
+            url($prefix.'/paytabs/return').'?'.http_build_query($request->all())
+        );
+    }
+}

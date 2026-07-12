@@ -518,6 +518,44 @@ return [
         //     ],
         // ],
 
+        // PayTabs (mada / cards / KNET / GCC+MENA — KSA / UAE / Egypt / Oman / Jordan /
+        // Global) — the package's 7th driver (hosted checkout + real auth→capture(partial)→
+        // void + refunds + card-3DS + webhook/return confirmation). Uses the
+        // `hosted_checkout` flow AND the `authorize_capture` flow (point a flow block's
+        // 'gateway' at 'paytabs'). Shipped COMMENTED like the tabby/tamara/tap stubs;
+        // activated by `payments:install --gateway=paytabs`. Test-vs-live is the PROFILE (a
+        // test profile_id + its Server Key) on the SAME host — no sandbox subdomain, no
+        // test_mode flag. The REGION host is REQUIRED (no default): the profile_id +
+        // server_key are scoped to it, and a mismatch surfaces as PayTabs'
+        // "(E): Authentication failed". Auth is the RAW server key in the `authorization`
+        // header (NOT Bearer) + profile_id in every body. The SAME Server Key signs BOTH
+        // verification channels (raw-body `Signature` header on the IPN; sorted-querystring
+        // `signature` field on the return) — there is NO separate webhook secret.
+        // 'paytabs' => [
+        //     'driver' => \Gulf\Payments\Gateways\PayTabs\PayTabsGateway::class,
+        //     'profile_id' => env('PAYTABS_PROFILE_ID'),   // body field on every call (region-scoped)
+        //     'server_key' => env('PAYTABS_SERVER_KEY'),   // raw `authorization` header + BOTH HMAC schemes
+        //     'client_key' => env('PAYTABS_CLIENT_KEY'),   // OPTIONAL — client-side SDKs only; never used by this driver
+        //     // REQUIRED — your region host (NO default): https://secure.paytabs.sa (KSA) |
+        //     // https://secure.paytabs.com (UAE) | https://secure-egypt.paytabs.com (Egypt) |
+        //     // https://secure-global.paytabs.com (Global).
+        //     'base_url' => env('PAYTABS_BASE_URL'),
+        //     // Currency allow-list — CONFIG DATA, not code (must match your profile's region;
+        //     // mada↔SAR / KNET↔KWD locks are acquirer-enforced and gated here).
+        //     'currencies' => ['SAR', 'AED', 'EGP', 'USD'],
+        //     'timeout' => env('PAYTABS_TIMEOUT', 30),
+        //     // One-time zero-code defaults (all optional — PayTabs' customer_details is optional):
+        //     'defaults' => [
+        //         'customer_email' => env('PAYTABS_DEFAULT_CUSTOMER_EMAIL'), // fallback when the charge has no customer email
+        //         'customer_street' => null,               // optional street1 for customer_details (omitted when unset)
+        //         'cart_description' => 'Order payment',   // required by PayTabs, 1–128 chars
+        //         'paypage_lang' => 'en',                  // hosted-page language (en|ar)
+        //         'callback_url' => null,                  // null => url({webhooks.prefix}/paytabs); MUST be HTTPS in production
+        //         'hide_shipping' => true,
+        //         'tran_class' => 'ecom',                  // ecom | recurring | moto
+        //     ],
+        // ],
+
     ],
 
     /*
