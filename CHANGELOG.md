@@ -5,6 +5,105 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] — 2026-07-12
+
+**Tabby (BNPL — KSA / UAE / Kuwait) — the package's FOURTH real gateway**, and the
+first honest **manual-capture BNPL** driver. Additive and **zero-new-dependency**: the
+frozen `GatewayDriver` contract stays **byte-identical**, the §5.4 shared webhook
+ingress (`WebhookController`) and `NormalizedEvent` are **untouched**, every existing
+driver (Stripe, Paymob, MyFatoorah, Fake) behaves identically, and no composer package
+is added (the driver rides `Concerns\SendsHttpRequests`). Posture: `hosted_checkout` →
+webhook-landed `RequiresCapture` → explicit `Payments::capture()` on fulfillment →
+close-as-void → refund-post-close → a retrieve-confirmed browser return. Every disclaim
+is loud (`supports()` honesty + a boot-time `ConfigValidator` failure), never silent.
+
+### Added — Tabby driver
+
+- **`TabbyGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`)
+  built against Tabby's **v2 Checkout API** (single Bearer token; environment is the
+  `sk_test_`/`sk_live_` KEY PREFIX, not a flag; region IS the base URL — `api.tabby.ai`
+  UAE/KWT vs `api.tabby.sa` KSA). `createCheckoutSession` → `POST /api/v2/checkout` →
+  a hosted pay-in-4 redirect (`ActionType::Redirect` to the installments `web_url`);
+  `capture` → `POST /captures` **then a required `GET /payments/{id}`** returning the
+  **cumulative** captured total (full auto-closes → `Succeeded`; partial stays
+  `AUTHORIZED` → `RequiresCapture` same-state); `void` → `POST /close` + retrieve
+  (`Canceled` on zero captures, `Succeeded` on partial-then-close); `refund` →
+  `POST /refunds` returning the **increment** (the manager accumulates); `retrieve` →
+  `GET /api/v2/payments/{id}`.
+- **The 200 + `rejected` CLEAN decline** — an ineligible buyer is HTTP `200` with
+  `status:"rejected"` (or `created` without `is_available`/`web_url`), NOT an error:
+  `createCheckoutSession()` returns a `Failed` `GatewayResponse` (no exception), the row
+  lands `Failed`, and the human-readable `rejection_reason` is readable off `raw()`.
+- **Static shared-secret header verification** (`TabbyWebhookVerifier`) — Tabby does NOT
+  sign webhooks; you choose the header NAME + a random VALUE at registration and Tabby
+  echoes them verbatim, so verification is a **constant-time (`hash_equals`) flat
+  compare, NOT an HMAC**. An empty configured secret fails **closed**
+  (`missing_webhook_secret`, before reading the header bag) — the MyFatoorah/Paymob
+  precedent adopted verbatim.
+- **RETRIEVE-based browser return (Design A)** — Tabby gives no return-query contract
+  and warns "never trust the redirect params," so the driver bakes
+  `tabby_ref={reference_id}` onto `merchant_urls` and `parseReturn()` recovers
+  `payment.id` from a read-only `PaymentRepository` ledger lookup, then confirms via a
+  server-side `GET /payments/{id}`. The return and its webhook synthesize the
+  **identical** `EventDedup` id (a fixed sentinel replaces the timestamp axis Tabby does
+  not share, plus a cumulative capture/refund discriminator) → one dedupe slot, applied
+  at most once. Degrades automatically to webhook-authoritative (Design B) when the ref
+  is absent.
+- **Single-axis reference model** — the ledger row is keyed on `payment.id` and NEVER
+  re-keyed; `alternateReferences` is always `[]`, so the shared ingress
+  alternate-reference loop never runs (byte-identical). The session id rides losslessly
+  in `raw()`.
+- **`TabbyStatusMapper`** — ONE case-folded table (webhook lowercase vs REST UPPERCASE),
+  with the overloaded `CLOSED` disambiguated (Σrefunds>0 → `Refunded`, else Σcaptures>0
+  → `Succeeded`, else → `Canceled`); the separate `fromCreateSession` eligibility axis;
+  fails LOUD (`UnmappedGatewayStatus`) on the unknown. `AUTHORIZED` lands
+  `RequiresCapture` (Paymob's precedent for the identical auth-hold condition).
+- **`TabbyErrorMapper`** — `409` → `refund_disputed_conflict` (MUST-NOT-retry, status
+  wins over any message); refund-before-close needles → `refund_not_closed`; 401/403 →
+  config error with a region-pairing hint; other business needles →
+  `business_rule_rejected`; the eligibility rejection is NEVER routed here (it is a
+  200 body branch).
+- **`TabbyConfig`** — the `secret_key`/`merchant_code`/`webhook_secret`(+header)/
+  `base_url`/`timeout` credentials plus a **currency allow-list** (a genuinely new
+  config axis: `AED/SAR/KWD` default, enforced as a fast-fail `GatewayConfigurationException`
+  before any HTTP) and the one-time `tabby.defaults` zero-code block.
+- **Derived `reference_id` idempotency** — the frozen `capture`/`refund` signatures carry
+  no caller key, so the driver derives a deterministic `gp_{sha256}` per logical op
+  (`'full'` amount component keeps a null-amount retry stable); the identical-amount
+  partial-op collision is documented.
+- **The 3-tier zero-code strategy** — synthesized defaults (Tier 1) + the one-time
+  `tabby.defaults` config block (Tier 2, the honest core) + per-charge
+  `->withGatewayOptions([...])` (Tier 3, with the documented merge-site ruling +
+  protected driver-owned keys). Honestly framed as a slightly weaker "zero per-charge
+  code + a one-time block" claim than Stripe/Paymob.
+- **`TabbyServiceProvider`** — config-gated auto-registration (registered by
+  `PaymentsServiceProvider` ONLY when the `gateways.tabby` block is present, mirroring
+  the Stripe/Paymob/MyFatoorah guards exactly).
+- **`TabbyInstaller`** (`payments:install --gateway=tabby`) — zero composer requires,
+  the five `TABBY_*` env keys, an opt-in `TabbyReturnController` return stub (`--stubs`),
+  and setup notes covering the API webhook registration (static header +
+  `X-Merchant-Code`), the region base URLs, the test credentials, and the Open-Decision-1
+  `merchant_urls` query-preservation sandbox-verify caveat.
+- **Config + docs** — a shipped-commented `gateways.tabby` block in `config/payments.php`,
+  a README gateway-matrix row + Tabby section, and
+  [`docs/gateways/tabby.md`](docs/gateways/tabby.md) (capability/disclaim table, the
+  manual-capture lifecycle, the decline path, static-header verify + fail-closed, the
+  honest 3-tier zero-code claim, the currency allow-list, error mapping, and Open
+  Decisions 1–6 with loud sandbox-verify notes).
+
+### Tests
+
+- `tests/Feature/Conformance/TabbyDriverConformanceTest.php` — the inherited conformance
+  kit: the disclaim half (CreateIntent/Authorize throw), both status casings + the three
+  CLOSED disambiguations, the single-axis reference round-trip, and the retrieve-based
+  return+webhook eventId **collapse** (Assertion 5b, over a faked read-only repository).
+- `tests/Feature/TabbyDriverFlowTest.php` — end-to-end through the real plumbing:
+  initiate → row keyed on `payment.id` → 200+rejected clean decline → authorized webhook
+  → `RequiresCapture` → full/partial capture → void → partial+full refund (+ the 409
+  branch) → the retrieve-confirmed return collapse → bad-header 400 → disclaimed flow
+  fails at boot.
+- `tests/Unit/Tabby{Config,StatusMapper,WebhookVerifier,ErrorMapper,WebhookParser,Installer}Test.php`.
+
 ## [2.3.0] — 2026-07-12
 
 **MyFatoorah (Kuwait / GCC / MENA aggregator) — the package's THIRD real gateway**, and

@@ -1,0 +1,54 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use Gulf\Payments\Facades\Payments;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+/**
+ * OPT-IN Tabby RETURN (browser redirect) controller published by
+ * `php artisan payments:install --gateway=tabby --stubs`.
+ *
+ * Tabby's server-to-server webhook (POST /payments/webhook/tabby) is the
+ * AUTHORITATIVE source of payment status; this browser redirect is UX only.
+ *
+ * The return redirect is UNSIGNED — Tabby gives no documented query-string contract,
+ * and its own rule is "never trust the redirect/query params alone." So parseReturn()
+ * recovers the payment id from your OWN ledger (via the baked `tabby_ref` correlation
+ * key) and performs a SERVER-SIDE retrieve (GET /payments/{id}) to authoritatively
+ * confirm the status before trusting the redirect. The recommended web-app wiring
+ * points Tabby's merchant_urls (success/cancel/failure) at THIS controller, which:
+ *   1. hands the query to the driver, which recovers payment.id from the ledger and
+ *      confirms via a server-side retrieve (a forged/unknown id throws
+ *      WebhookSignatureException => 400; an absent/unmatched tabby_ref yields null =>
+ *      treated as pending — never trusted),
+ *   2. then sends the customer to your own success / pending page.
+ *
+ * A headless app can instead point the merchant_urls straight at the package's own
+ * GET /payments/webhook/tabby/return route (enabled via
+ * config('payments.webhooks.return_url_enabled')), which answers a bare 200.
+ *
+ * Delete this file if you do not need a custom return page.
+ */
+final class TabbyReturnController
+{
+    public function __invoke(Request $request): RedirectResponse
+    {
+        $driver = Payments::gateway('tabby');
+
+        // Reads the baked ?tabby_ref=... , recovers payment.id from the ledger, and
+        // performs the server-side GET /payments/{id} confirmation, then normalizes.
+        $event = $driver->parseReturn($request->query(), $request->headers->all());
+
+        // The webhook remains authoritative; this is UX. Route the customer to the
+        // right page based on the confirmed status. Adjust to your app.
+        if ($event !== null && $event->status->isSuccessful()) {
+            return redirect()->route('checkout.success');
+        }
+
+        return redirect()->route('checkout.pending');
+    }
+}

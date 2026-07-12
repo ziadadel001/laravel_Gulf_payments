@@ -1170,7 +1170,7 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 
 ## Gateways
 
-Three real drivers ship today; each is one driver class + one config block. Adding a
+Four real drivers ship today; each is one driver class + one config block. Adding a
 gateway never touches the frozen `GatewayDriver` contract.
 
 | Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
@@ -1178,6 +1178,7 @@ gateway never touches the frozen `GatewayDriver` contract.
 | **Stripe** | Global | `payment_intent`, `hosted_checkout`, `authorize_capture`, `save_card`, Connect | capture / void / refund (+ full RefundManagement, Connect money movement) | Webhook (+ SCA return) | fullest-featured reference |
 | **Paymob** | Egypt / KSA / UAE / Oman | `hosted_checkout` (Unified Intention API → Unified Checkout redirect) | capture / void / refund (full + partial) | Webhook (authoritative) **+** browser return | [`docs/gateways/paymob.md`](docs/gateways/paymob.md) |
 | **MyFatoorah** | Kuwait / KSA / UAE / Qatar / Bahrain / Oman / Jordan / Egypt | `hosted_checkout` (v2 `SendPayment` → hosted invoice redirect; KNET, mada, cards, Apple Pay) | refund (full + partial + repeated partial) | Webhook V2 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md) |
+| **Tabby** | KSA / UAE / Kuwait | `hosted_checkout` (BNPL pay-in-4 → hosted-page redirect; auth lands `RequiresCapture`) | capture (full + partial, on fulfillment) / void (close) / refund (post-close) | Webhook — static shared-secret header (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tabby.md`](docs/gateways/tabby.md) |
 
 ### Paymob (Egypt / MENA)
 
@@ -1260,6 +1261,57 @@ connect/marketplace — is disclaimed **loudly** via `supports()` + a boot-time
 `ConfigValidator` failure. The country-scoped token + per-country base-URL table, the
 Webhook-V2 setup, and the HMAC field-order sandbox-verify caveat are in
 [`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md).
+
+### Tabby (BNPL — KSA / UAE / Kuwait)
+
+Tabby is the package's **fourth** real gateway (v2.4.0) — the first honest
+**manual-capture BNPL** driver. The customer is redirected to Tabby's hosted pay-in-4
+page; Tabby scores + OTP-verifies them and the payment lands **`AUTHORIZED`** — money
+is only collected when you explicitly **`capture()`** on fulfillment. Like Paymob /
+MyFatoorah it is **additive and zero-new-dependency**: it rides the shared HTTP seam,
+so the Stripe path stays byte-identical.
+
+```bash
+php artisan payments:install --gateway=tabby   # writes the TABBY_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.tabby block, then:
+'flows' => [
+    'pay_link_tabby' => [
+        'gateway' => 'tabby',
+        'strategy' => 'hosted_checkout',
+        'params' => ['mode' => 'payment'],
+    ],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_tabby')
+    ->charge(Money::of('300.00', 'SAR'))
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the Tabby hosted pay-in-4 page
+
+// later, on fulfillment:
+Payments::capture($payment);                // collect the money → Succeeded
+```
+
+The lifecycle is `hosted_checkout` → `authorized` webhook lands **`RequiresCapture`** →
+`Payments::capture()` (full or partial) → `Succeeded` → close-as-void
+(`Payments::void()`) / refund-post-close (`Payments::refund()`). Webhook verification is
+a **static shared-secret header compare — NOT an HMAC** (you choose the header name +
+value at registration; Tabby echoes them verbatim; an empty configured secret fails
+**closed**). An ineligible buyer is a **clean decline** (HTTP `200` + `status: rejected`
+→ a `Failed` row, no exception). The unsigned browser return is confirmed by a
+**server-side `GET /payments/{id}` retrieve** (the payment id recovered from your ledger
+via a baked `tabby_ref`), collapsing onto the webhook's one dedupe slot. The ledger is
+**single-axis** (`payment.id`, never re-keyed). Everything Tabby does not do —
+`payment_intent`/`authorize_capture` (no server intent/authorize primitive), saved
+cards, connect — is disclaimed **loudly** via `supports()` + a boot-time
+`ConfigValidator` failure. The static-header verification, the required-`reference_id`
+idempotency, the currency allow-list, the 3-tier zero-code strategy, and the
+sandbox-verify Open Decisions are in [`docs/gateways/tabby.md`](docs/gateways/tabby.md).
 
 ## Architecture
 

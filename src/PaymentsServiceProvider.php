@@ -32,6 +32,8 @@ use Gulf\Payments\Gateways\Paymob\PaymobInstaller;
 use Gulf\Payments\Gateways\Paymob\PaymobServiceProvider;
 use Gulf\Payments\Gateways\Stripe\StripeInstaller;
 use Gulf\Payments\Gateways\Stripe\StripeServiceProvider;
+use Gulf\Payments\Gateways\Tabby\TabbyInstaller;
+use Gulf\Payments\Gateways\Tabby\TabbyServiceProvider;
 use Gulf\Payments\Installer\Console\InstallCommand;
 use Gulf\Payments\Installer\GatewayInstallerRegistry;
 use Gulf\Payments\Repositories\EloquentPaymentRepository;
@@ -282,6 +284,14 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.myfatoorah') !== null) {
             $this->app->register(MyFatoorahServiceProvider::class);
         }
+
+        // v2.4.0 (Tabby): the standalone Tabby provider (its own config VO +
+        // parser/mapper/verifier/driver bindings), registered ONLY when the additive
+        // tabby gateway block is present — mirroring the Stripe/Paymob/MyFatoorah guards
+        // exactly, so a Stripe-only (or Stripe+Paymob+MyFatoorah) install is byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.tabby') !== null) {
+            $this->app->register(TabbyServiceProvider::class);
+        }
     }
 
     /**
@@ -308,6 +318,12 @@ class PaymentsServiceProvider extends ServiceProvider
             // keys + prints the portal/webhook/base-URL setup notes before the
             // commented gateway block is uncommented (no runtime driver dependency).
             $registry->register($app->make(MyFatoorahInstaller::class));
+
+            // v2.4.0 (Tabby): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=tabby` writes the TABBY_* env keys + prints the
+            // API-webhook-registration / base-URL / test-credential setup notes before the
+            // commented gateway block is uncommented (no runtime driver dependency).
+            $registry->register($app->make(TabbyInstaller::class));
 
             return $registry;
         });

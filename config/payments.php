@@ -398,6 +398,43 @@ return [
         //     'timeout' => env('MYFATOORAH_TIMEOUT', 30),
         // ],
 
+        // Tabby (BNPL — KSA / UAE / Kuwait) — the package's 4th driver (hosted checkout
+        // + manual capture on fulfillment + close-as-void + refund-post-close + webhook/
+        // return confirmation). Uses the `hosted_checkout` flow (point a flow block's
+        // 'gateway' at 'tabby'). Shipped COMMENTED like the paymob/myfatoorah stubs: an
+        // opt-in template the installer (`payments:install --gateway=tabby`) activates.
+        // Uncomment + fill the env keys to enable. Environment is the KEY PREFIX
+        // (sk_test_ / sk_live_) — same host either way. Region IS the base URL:
+        // api.tabby.ai (UAE/KWT) vs api.tabby.sa (KSA).
+        // 'tabby' => [
+        //     'driver' => \Gulf\Payments\Gateways\Tabby\TabbyGateway::class,
+        //     'secret_key' => env('TABBY_SECRET_KEY'),           // Bearer on every call
+        //     'merchant_code' => env('TABBY_MERCHANT_CODE'),     // issued by your Tabby account manager
+        //     // Webhook verification is a STATIC shared-secret header (not HMAC): you choose
+        //     // BOTH the header name and the random value when registering the webhook with
+        //     // Tabby; Tabby echoes them verbatim on every delivery.
+        //     'webhook_secret' => env('TABBY_WEBHOOK_SECRET'),   // the header VALUE (generate a long random string)
+        //     'webhook_secret_header' => env('TABBY_WEBHOOK_SECRET_HEADER', 'X-Tabby-Webhook-Secret'), // the header TITLE
+        //     'base_url' => env('TABBY_BASE_URL', 'https://api.tabby.ai'), // KSA: https://api.tabby.sa
+        //     // Currency allow-list — CONFIG DATA, not code (Tabby's documented enum is
+        //     // AED/SAR/KWD; do not add others without confirming with Tabby).
+        //     'currencies' => ['AED', 'SAR', 'KWD'],
+        //     'timeout' => env('TABBY_TIMEOUT', 30),
+        //     // One-time zero-code defaults: Tabby's checkout body requires buyer/order/
+        //     // history/shipping data the package's FlowContext does not carry. Fill these
+        //     // ~5 static lines ONCE; override per-charge via ->withGatewayOptions().
+        //     'defaults' => [
+        //         'buyer_email' => env('TABBY_DEFAULT_BUYER_EMAIL'),   // syntactically valid fallback email
+        //         'buyer_phone' => env('TABBY_DEFAULT_BUYER_PHONE'),   // Tabby mask, e.g. 500000001
+        //         'shipping' => ['city' => '', 'address' => '', 'zip' => ''],
+        //         'registered_since' => null,   // null => now (ISO 8601)
+        //         'loyalty_level' => 0,
+        //         'item_title' => 'Order',
+        //         'item_category' => 'general',
+        //         'lang' => 'en',
+        //     ],
+        // ],
+
     ],
 
     /*
