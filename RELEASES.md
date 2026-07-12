@@ -6,6 +6,7 @@ Release notes for `gulf/payments`, one entry per tag. Each links to the full
 
 | Version | Date | Highlight |
 |---|---|---|
+| [v2.7.1](#v271) | 2026-07-12 | Package metadata — keywords + `suggest` cleanup |
 | [v2.7.0](#v270) | 2026-07-12 | **Tap** (KNET/mada/GCC) — the sixth gateway |
 | [v2.6.0](#v260) | 2026-07-12 | Completeness pass — docs, catalog, hygiene |
 | [v2.5.1](#v251) | 2026-07-12 | Installer offers to `composer require` a gateway SDK |
@@ -22,6 +23,13 @@ scheme, **zero new runtime dependencies**. Every driver is integrable with **con
 facade calls + `payments:install` only** (no gateway-integration code).
 
 ---
+
+## v2.7.1
+**Package metadata (no code change).** Expanded the Packagist `keywords` to cover all six
+gateways (`paymob`/`myfatoorah`/`tabby`/`tamara`/`tap` + `bnpl`/`knet`/`mada`/`gcc`), and
+removed the redundant `stripe/stripe-php` `suggest` — `payments:install` offers to install
+the SDK for you (v2.5.1) and a missing SDK fails loud at runtime.
+→ [CHANGELOG](CHANGELOG.md#271--2026-07-12)
 
 ## v2.7.0
 **Tap Payments (KNET/mada/GCC cards), the sixth gateway.** A hosted-page-first card PSP
@@ -95,7 +103,7 @@ with the [GitHub CLI](https://cli.github.com/) installed and authenticated
 section as the notes:
 
 ```bash
-for tag in v2.0.0 v2.1.0 v2.2.0 v2.3.0 v2.4.0 v2.5.0 v2.5.1 v2.6.0 v2.7.0; do
+for tag in v2.0.0 v2.1.0 v2.2.0 v2.3.0 v2.4.0 v2.5.0 v2.5.1 v2.6.0 v2.7.0 v2.7.1; do
   gh release create "$tag" --title "$tag" --notes "$(gh api repos/:owner/:repo/contents/CHANGELOG.md >/dev/null 2>&1; echo "See CHANGELOG.md for ${tag}.")" || true
 done
 ```

@@ -5,6 +5,18 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.1] — 2026-07-12
+
+### Changed — package metadata (no code change)
+
+- **Expanded `keywords`** to cover all six gateways (`paymob`, `myfatoorah`, `tabby`,
+  `tamara`, `tap`) + regional terms (`bnpl`, `knet`, `mada`, `gcc`), not just Stripe — for
+  Packagist discoverability.
+- **Removed the `stripe/stripe-php` `suggest` entry.** `payments:install --gateway=stripe`
+  offers to run `composer require stripe/stripe-php` for you (v2.5.1), and a missing SDK
+  fails loud at runtime (`GatewaySdkMissing`), so the suggestion was redundant. It remains
+  in `require-dev` for the package's own test suite.
+
 ## [2.7.0] — 2026-07-12
 
 **Tap Payments — the package's SIXTH gateway (KNET / mada / GCC cards / Benefit / Apple Pay).**
