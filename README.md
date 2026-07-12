@@ -1174,7 +1174,7 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 
 ## Gateways
 
-Five real drivers ship today; each is one driver class + one config block. Adding a
+Six real drivers ship today; each is one driver class + one config block. Adding a
 gateway never touches the frozen `GatewayDriver` contract.
 
 | Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
@@ -1185,6 +1185,49 @@ gateway never touches the frozen `GatewayDriver` contract.
 | **Tabby** | KSA / UAE / Kuwait | `hosted_checkout` (BNPL pay-in-4 → hosted-page redirect; auth lands `RequiresCapture`) | capture (full + partial, on fulfillment) / void (close) / refund (post-close) | Webhook — static shared-secret header (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tabby.md`](docs/gateways/tabby.md) |
 | **Tamara** | KSA / UAE / Bahrain / Kuwait / Oman | `hosted_checkout` (BNPL → hosted-page redirect; `order_approved` → a **webhook-driven authorise** seam → `RequiresCapture`) | capture (full + partial) / void (cancel) / refund (post-capture) | Webhook — hand-rolled HS256 JWT (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tamara.md`](docs/gateways/tamara.md) |
 | **Tap** | Kuwait / KSA / UAE / Bahrain / Oman / Qatar / Egypt | `hosted_checkout` **and** `authorize_capture` (KNET / mada / GCC cards / Apple Pay → hosted-page redirect; real card 3DS) | capture (full + partial, via charge-on-authorize) / void / refund (full + partial) | Webhook — `hashstring` HMAC-SHA256 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tap.md`](docs/gateways/tap.md) |
+
+### Install one gateway, several, or all — and what each needs
+
+Every gateway is **opt-in**. `payments:install` publishes the core scaffolding once, then
+wires only the gateway(s) you name — install as few or as many as you like, now or later
+(re-running is idempotent):
+
+```bash
+# one gateway
+php artisan payments:install --gateway=tap
+
+# several — repeat --gateway
+php artisan payments:install --gateway=stripe --gateway=tabby --gateway=tap
+
+# every registered gateway
+php artisan payments:install --all
+
+# interactive: run with no flags and pick from a multiselect
+php artisan payments:install
+```
+
+Then, for any install: run `php artisan migrate`, uncomment + fill the gateway's block in
+`config/payments.php`, and point at least one flow at it (`'gateway' => '<key>'`). **The
+webhook route is auto-registered — no controller code to write.** (`--stubs` adds optional
+browser controller/route stubs; `--dry-run` previews without writing; `--with=<module>` /
+`--full` publish optional schema-module migrations.)
+
+**What each gateway needs** — only **Stripe** pulls an SDK; the five regional drivers are
+pure HTTP (**zero** extra Composer dependencies). `payments:install` seeds these keys into
+`.env` / `.env.example` as blank placeholders for you to fill:
+
+| Gateway | Extra Composer package | Env keys (installer-seeded) | Also needs |
+|---|---|---|---|
+| **Stripe** | `stripe/stripe-php:^16.0` — the installer **offers to run `composer require`** for you in an interactive run (else prints the line) | `STRIPE_SECRET`, `STRIPE_KEY`, `STRIPE_WEBHOOK_SECRET` (+ a Connect signing secret when the `connected_accounts` module is enabled) | — |
+| **Paymob** | none | `PAYMOB_SECRET_KEY`, `PAYMOB_PUBLIC_KEY`, `PAYMOB_API_KEY`, `PAYMOB_HMAC_SECRET`, `PAYMOB_INTEGRATION_CARD`, `PAYMOB_INTEGRATION_WALLET`, `PAYMOB_BASE_URL` (region) | — |
+| **MyFatoorah** | none | `MYFATOORAH_API_TOKEN`, `MYFATOORAH_WEBHOOK_SECRET`, `MYFATOORAH_BASE_URL` (per-country host; sandbox default) | — |
+| **Tabby** | none | `TABBY_SECRET_KEY`, `TABBY_MERCHANT_CODE`, `TABBY_WEBHOOK_SECRET`, `TABBY_WEBHOOK_SECRET_HEADER`, `TABBY_BASE_URL` (UAE/KWT vs KSA host) | — |
+| **Tamara** | none | `TAMARA_API_TOKEN`, `TAMARA_NOTIFICATION_TOKEN`, `TAMARA_BASE_URL` (sandbox default), `TAMARA_AUTO_AUTHORISE` (default **on**) | **a running queue worker** (`php artisan queue:work`) — the merchant-authorise step is a queued reactor — **and the scheduler** (reconcile) |
+| **Tap** | none | `TAP_SECRET_KEY`, `TAP_MERCHANT_ID`, `TAP_BASE_URL`, `TAP_LANG_CODE` | — |
+
+Test vs live is selected by the **key prefix** (`sk_test_`/`sk_live_`) or the per-gateway
+`*_BASE_URL` — there is no separate test-mode flag. Running the scheduler (the
+reconciliation safety-net jobs) benefits **every** install and is **required** for Tamara.
 
 ### Paymob (Egypt / MENA)
 
