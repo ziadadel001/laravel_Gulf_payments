@@ -26,8 +26,10 @@ with everything left at its default the package runs on 2 tables and makes
 zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is #2,
 **MyFatoorah (Kuwait / GCC / MENA)** is #3, **Tabby (BNPL — KSA / UAE / Kuwait)** is #4,
 **Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5, **Tap (KNET / mada /
-GCC cards / Apple Pay)** is #6, and **PayTabs (mada / cards — KSA / UAE / Egypt / GCC)**
-is #7 — the proof the config-driven architecture generalizes (see [Gateways](#gateways)).
+GCC cards / Apple Pay)** is #6, **PayTabs (mada / cards — KSA / UAE / Egypt / GCC)**
+is #7, and **Amazon Payment Services (APS / ex-PayFort — cards / mada, Egypt / UAE /
+KSA / GCC)** is #8 — the proof the config-driven architecture generalizes (see
+[Gateways](#gateways)).
 
 ## Zero-code Stripe in 5 minutes
 
@@ -1174,7 +1176,7 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 
 ## Gateways
 
-Seven real drivers ship today; each is one driver class + one config block. Adding a
+Eight real drivers ship today; each is one driver class + one config block. Adding a
 gateway never touches the frozen `GatewayDriver` contract.
 
 | Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
@@ -1186,6 +1188,7 @@ gateway never touches the frozen `GatewayDriver` contract.
 | **Tamara** | KSA / UAE / Bahrain / Kuwait / Oman | `hosted_checkout` (BNPL → hosted-page redirect; `order_approved` → a **webhook-driven authorise** seam → `RequiresCapture`) | capture (full + partial) / void (cancel) / refund (post-capture) | Webhook — hand-rolled HS256 JWT (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tamara.md`](docs/gateways/tamara.md) |
 | **Tap** | Kuwait / KSA / UAE / Bahrain / Oman / Qatar / Egypt | `hosted_checkout` **and** `authorize_capture` (KNET / mada / GCC cards / Apple Pay → hosted-page redirect; real card 3DS) | capture (full + partial, via charge-on-authorize) / void / refund (full + partial) | Webhook — `hashstring` HMAC-SHA256 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tap.md`](docs/gateways/tap.md) |
 | **PayTabs** | KSA / UAE / Egypt / Oman / Jordan / Global | `hosted_checkout` **and** `authorize_capture` (mada / cards / KNET → hosted-page redirect; real card 3DS) | capture (full + partial) / void / refund (full + partial) — one endpoint, switching `tran_type` | Webhook — raw-body HMAC-SHA256 (authoritative) **+** signed, retrieve-confirmed browser return | [`docs/gateways/paytabs.md`](docs/gateways/paytabs.md) |
+| **Amazon Payment Services** (ex-PayFort) | Egypt / UAE / KSA / Jordan / GCC | `hosted_checkout` **and** `authorize_capture` (cards / mada / Apple Pay / KNET → **form-POST** redirect via `payments::post-redirect`; real card 3DS) | capture (full + partial) / void (full-only) / refund (full + partial) | Webhook — two-phrase SHA (authoritative) **+** signed browser return | [`docs/gateways/aps.md`](docs/gateways/aps.md) |
 
 ### Install one gateway, several, or all — and what each needs
 
@@ -1225,9 +1228,12 @@ pure HTTP (**zero** extra Composer dependencies). `payments:install` seeds these
 | **Tabby** | none | `TABBY_SECRET_KEY`, `TABBY_MERCHANT_CODE`, `TABBY_WEBHOOK_SECRET`, `TABBY_WEBHOOK_SECRET_HEADER`, `TABBY_BASE_URL` (UAE/KWT vs KSA host) | — |
 | **Tamara** | none | `TAMARA_API_TOKEN`, `TAMARA_NOTIFICATION_TOKEN`, `TAMARA_BASE_URL` (sandbox default), `TAMARA_AUTO_AUTHORISE` (default **on**) | **a running queue worker** (`php artisan queue:work`) — the merchant-authorise step is a queued reactor — **and the scheduler** (reconcile) |
 | **Tap** | none | `TAP_SECRET_KEY`, `TAP_MERCHANT_ID`, `TAP_BASE_URL`, `TAP_LANG_CODE` | — |
+| **PayTabs** | none | `PAYTABS_PROFILE_ID`, `PAYTABS_SERVER_KEY`, `PAYTABS_CLIENT_KEY` (optional), `PAYTABS_BASE_URL` (region host — **required**, no default) | publish the opt-in return stub (`--stubs`) + enable `return_url_enabled` for the browser return |
+| **Amazon Payment Services** (ex-PayFort) | none | `APS_ACCESS_CODE`, `APS_MERCHANT_IDENTIFIER`, `APS_SHA_REQUEST_PHRASE`, `APS_SHA_RESPONSE_PHRASE`, `APS_SHA_TYPE` (sha256), `APS_TEST_MODE`, `APS_DEFAULT_CUSTOMER_EMAIL` | render `payments::post-redirect` at the checkout touchpoint (form-POST); publish the opt-in return stub (`--stubs`) for the browser return |
 
-Test vs live is selected by the **key prefix** (`sk_test_`/`sk_live_`) or the per-gateway
-`*_BASE_URL` — there is no separate test-mode flag. Running the scheduler (the
+Test vs live is selected by the **key prefix** (`sk_test_`/`sk_live_`), the per-gateway
+`*_BASE_URL`, or APS's `APS_TEST_MODE` host pair — there is no separate test-mode flag for
+the key-prefix / base-URL gateways. Running the scheduler (the
 reconciliation safety-net jobs) benefits **every** install and is **required** for Tamara.
 
 ### Paymob (Egypt / MENA)
@@ -1524,6 +1530,51 @@ SetupIntent**, disclaimed rather than force-fit onto the Stripe-vault interface)
 boot-time `ConfigValidator` failure. The two-scheme verification, the capture-cumulative /
 refund-increment asymmetry, the 3-tier zero-code, and the sandbox-verify Open Decisions are in
 [`docs/gateways/paytabs.md`](docs/gateways/paytabs.md).
+
+### Amazon Payment Services (APS / ex-PayFort — cards / mada, Egypt / UAE / KSA / GCC)
+
+APS is the package's **eighth** real gateway (v2.9.0) and its **first form-POST-redirect PSP**.
+Like the other regional drivers it is **additive and zero-new-dependency** (it rides the shared
+HTTP seam), so the Stripe path stays byte-identical — and it needed **zero shared-code changes**
+(the frozen contract, `RedirectAction`, `ActionType`, `NormalizedEvent`, and the ingress are all
+untouched; APS is merely the first producer of the long-existing `ActionType::RedirectPost`).
+
+```bash
+php artisan payments:install --gateway=aps   # writes the APS_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.aps block, then:
+'flows' => [
+    'pay_link_aps' => ['gateway' => 'aps', 'strategy' => 'hosted_checkout', 'params' => ['mode' => 'payment']],
+    'pay_auth_aps' => ['gateway' => 'aps', 'strategy' => 'authorize_capture', 'params' => ['capture' => 'manual']],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_aps')->charge(Money::of('200.00', 'SAR'))->execute();
+
+// APS returns a FORM-POST action, not a GET URL — render the shipped view (redirectUrl() is NOT enough):
+return $pending->action()?->type === \Gulf\Payments\Enums\ActionType::RedirectPost
+    ? view('payments::post-redirect', ['action' => $pending->action()])
+    : redirect()->away($pending->redirectUrl());
+```
+
+**The crux:** initiation makes **no API call** — the driver locally builds a signed hidden-field
+set the browser must **HTTP-POST** to APS's `…/FortAPI/paymentPage`, so the next-action is a
+`RedirectPost` action rendered by the shipped **`payments::post-redirect`** view. The confirmation
+returns as two signed form-POSTs (the browser return + the server notification), both verified with
+the **SHA RESPONSE phrase**; maintenance ops (`CAPTURE` + a required `CHECK_STATUS` follow-up for the
+cumulative, full-only `VOID_AUTHORIZATION`, `REFUND`) are JSON POSTs to a different host. The
+make-or-break is the **two-phrase signature**: one plain-SHA algorithm (sort → `k=v` → wrap the
+phrase at BOTH ends → hash, NOT HMAC) keyed by **two secrets** — the REQUEST phrase signs outbound,
+the RESPONSE phrase verifies inbound; crossing them surfaces as message code **008**. There is **no
+auth header** (APS authenticates per-message); amounts are **minor-unit integers**. The ledger is
+keyed on our **`merchant_reference`** and **re-keyed to `fort_id`** on the first confirmation (the
+Paymob alternate-reference mechanism). `ThreeDSecure` is honestly **true**; `CreateIntent`,
+`ManageCustomers` / `OffSession` / `SetupIntent`, and `NativeIdempotency` are disclaimed **loudly**.
+The two-phrase signature, the form-POST recipe, the capture-cumulative / refund-increment asymmetry,
+and the zero-code tiers are in [`docs/gateways/aps.md`](docs/gateways/aps.md).
 
 ## Architecture
 

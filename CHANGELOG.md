@@ -5,6 +5,54 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0] — 2026-07-13
+
+**Amazon Payment Services (APS / ex-PayFort) — the package's EIGHTH gateway and its FIRST
+form-POST-redirect PSP** (cards / mada / MEEZA / Apple Pay / KNET / NAPS / Benefit / STC Pay;
+Egypt / UAE / KSA / Jordan / GCC). Both the `hosted_checkout` AND `authorize_capture` flows light up
+**config-only**. The frozen `GatewayDriver` contract, `RedirectAction`, `ActionType`,
+`NormalizedEvent`, `PaymentStateMachine`, `PaymentTransitioner`, and the `WebhookController` ingress
+are all **byte-identical**; **zero new Composer dependencies** (the driver rides
+`Concerns\SendsHttpRequests`, no SDK). A non-APS install never loads a line of APS.
+
+### Added — the APS driver (`src/Gateways/Aps/`)
+
+- **`ApsGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`) — the crux:
+  `createCheckoutSession()` / `authorize()` make **NO API call**; they locally build a signed
+  hidden-field set and return a `RedirectAction{method:'POST', parameters, type: RedirectPost}` the
+  browser form-POSTs to `…/FortAPI/paymentPage`. Maintenance ops are JSON POSTs to a different host:
+  `CAPTURE` (partial, + a REQUIRED `CHECK_STATUS` follow-up for the CUMULATIVE captured total),
+  `VOID_AUTHORIZATION` (full-only), `REFUND` (INCREMENT), and `retrieve()` via `CHECK_STATUS`
+  (`query_command`, not `command`). There is **NO auth header** — APS authenticates per-message; the
+  amount is a MINOR-UNIT integer.
+- **`ApsSignature`** — the make-or-break: ONE plain-SHA algorithm (sort → `k=v` no-separator → wrap
+  the phrase at BOTH ends → `hash(sha_type, …)`, NOT HMAC) keyed by TWO secrets — the SHA REQUEST
+  phrase signs OUTBOUND, the SHA RESPONSE phrase verifies INBOUND. The phrase is baked into the
+  method name so a cross-phrase call cannot be expressed; a crossed config surfaces as message code
+  008. The docs' worked-example digest is test-locked.
+- **`ApsWebhookParser`** — fail-closed on an empty Response phrase FIRST on BOTH channels; a
+  content-sniff decode (JSON and form-urlencoded verify identically); a `04` capture confirmation →
+  **200-ignore** (the premature-Succeeded hazard); a `06` refund → `amountRefunded = null` (the Tap
+  F1 posture — the ABSOLUTE-overlay regression averted); `gatewayReference = fort_id` +
+  `alternateReferences = [merchant_reference]` (the Paymob re-key mechanism); fixed-sentinel eventId
+  so the return and its notification twin collapse onto ONE dedupe slot.
+- **`ApsConfig`** (sandbox/prod host pair derived from `test_mode`; validated `sha_type`; currency
+  allow-list), **`ApsStatusMapper`** (the 2-digit table, loud on unknown), **`ApsErrorMapper`** (the
+  200-body failure router + the crossed-phrase 008 diagnosis), **`ApsServiceProvider`** (config-gated,
+  auto-registered), and **`ApsInstaller`** + the opt-in POST-forwarding return stub.
+
+### Added — a shared additive asset
+
+- **`resources/views/post-redirect.blade.php`** (`payments::post-redirect`) — a gateway-agnostic
+  renderer for ANY `RedirectPost` next-action (an auto-submitting hidden-input form). APS is the
+  first producer of the long-existing `ActionType::RedirectPost`; the next form-POST PSP reuses it.
+  Inert unless an app explicitly renders it.
+
+### Wiring (additive only)
+
+- `config/payments.php` — a commented `gateways.aps` block; `PaymentsServiceProvider` — the eighth
+  config-gated provider guard + the unconditional `ApsInstaller` registration; `docs/gateways/aps.md`.
+
 ## [2.8.0] — 2026-07-12
 
 **PayTabs — the package's SEVENTH gateway (mada / cards / KNET / GCC + MENA — KSA / UAE /

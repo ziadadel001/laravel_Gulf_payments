@@ -556,6 +556,43 @@ return [
         //     ],
         // ],
 
+        // Amazon Payment Services (APS, ex-PayFort — cards / mada / MEEZA / Apple Pay / KNET /
+        // STC Pay; Egypt / UAE / KSA / Jordan / GCC) — the package's 8th driver (form-POST
+        // hosted checkout + real auth→capture(partial)→void(FULL-only)→refund(partial) + card
+        // 3DS + signed return AND webhook confirmation). Lights the `hosted_checkout` AND
+        // `authorize_capture` flows config-only. Shipped COMMENTED like the tabby/tamara/tap/
+        // paytabs stubs; uncomment + set the env to enable.
+        // THE WRINKLE: APS initiation is a signed FORM-POST, not a GET URL — the next-action is
+        // RedirectAction{method:'POST', parameters, type: RedirectPost}; render it with the
+        // shipped `payments::post-redirect` view (redirectUrl() alone is NOT enough — see
+        // docs/gateways/aps.md). TWO SECRETS: the SHA REQUEST phrase signs everything we SEND;
+        // the SHA RESPONSE phrase verifies everything APS sends BACK (return + webhook). Never
+        // cross them (a crossed pair surfaces as message code 008). Amounts are MINOR-UNIT
+        // integers. Test-vs-live is the HOST PAIR, derived from test_mode (sbcheckout/
+        // sbpaymentservices vs checkout/paymentservices .payfort.com) + your test credentials.
+        // 'aps' => [
+        //     'driver' => \Gulf\Payments\Gateways\Aps\ApsGateway::class,
+        //     'access_code' => env('APS_ACCESS_CODE'),                 // per-channel API access token (a body field)
+        //     'merchant_identifier' => env('APS_MERCHANT_IDENTIFIER'), // merchant account id (a body field)
+        //     'sha_request_phrase' => env('APS_SHA_REQUEST_PHRASE'),   // signs OUTBOUND (redirect fields + API bodies)
+        //     'sha_response_phrase' => env('APS_SHA_RESPONSE_PHRASE'), // verifies INBOUND (return + notification)
+        //     'sha_type' => env('APS_SHA_TYPE', 'sha256'),             // sha256 (default) | sha512 — MUST match Security Settings
+        //     'test_mode' => env('APS_TEST_MODE', true),               // selects the sb… vs prod host pair
+        //     'checkout_base_url' => null,                             // optional override; else derived from test_mode
+        //     'api_base_url' => null,                                  // optional override; else derived from test_mode
+        //     'language' => 'en',                                      // en | ar — part of the signed set
+        //     // Currency allow-list — CONFIG DATA, not code (must match your APS account's enabled set).
+        //     'currencies' => ['AED', 'SAR', 'EGP', 'USD'],
+        //     'timeout' => env('APS_TIMEOUT', 30),
+        //     // One-time zero-code defaults:
+        //     'defaults' => [
+        //         'customer_email' => env('APS_DEFAULT_CUSTOMER_EMAIL'), // REQUIRED fallback when the charge has no customer email
+        //         'order_description' => 'Order payment',
+        //         'return_url' => null,   // null => webhook-only; else your POST-capable return endpoint (the stub)
+        //         'payment_option' => null, // e.g. 'MADA' to lock the scheme; null lets APS offer all
+        //     ],
+        // ],
+
     ],
 
     /*

@@ -1,0 +1,49 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+/**
+ * OPT-IN Amazon Payment Services (APS / ex-PayFort) RETURN (browser redirect) controller
+ * published by `php artisan payments:install --gateway=aps --stubs`.
+ *
+ * APS's server-to-server Notification (POST /payments/webhook/aps) is an AUTHORITATIVE
+ * source of payment status; this browser return (the Direct Transaction Feedback) is a
+ * belt-and-braces confirmation that collapses onto the same dedupe slot.
+ *
+ * ── Why a POST-forwarding stub? ───────────────────────────────────────────────
+ * APS **form-POSTs** the browser back to your `return_url` (application/x-www-form-urlencoded,
+ * incl. `signature`). The package's own return ingress is a GET route
+ * (GET /payments/webhook/aps/return reading the query string), so this controller bridges
+ * the two: it 302-forwards EVERY posted field VERBATIM as a query string to that package
+ * route, where parseReturn() verifies the SHA RESPONSE-phrase signature and normalizes
+ * directly (the return is signed over its full param set — no retrieve is needed).
+ *
+ * This forwarding is LOSSLESS for the signature because APS's signature is computed over the
+ * field KEY/VALUE PAIRS (drop `signature`, drop empties, ksort, wrap the phrase at both
+ * ends), NOT over the transport bytes — so form-POST → query-string round-trips identically.
+ *
+ * IMPORTANT: the signature is verified inside the driver's parseReturn(); this controller
+ * must NOT filter, rename, or re-order fields.
+ *
+ * The route is deliberately CSRF-exempt (APS POSTs cross-site with no CSRF token) — see
+ * routes-aps-return.php.stub.
+ *
+ * Delete this file (and the route fragment) if you point APS's `return_url` at your own page.
+ */
+final class ApsReturnController
+{
+    public function __invoke(Request $request): RedirectResponse
+    {
+        $prefix = trim((string) config('payments.webhooks.prefix', 'payments/webhook'), '/');
+
+        // Forward every posted field verbatim to the package's GET return route.
+        return redirect()->to(
+            url($prefix.'/aps/return').'?'.http_build_query($request->all())
+        );
+    }
+}
