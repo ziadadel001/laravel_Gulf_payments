@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Gulf\Payments\Installer\Console;
 
+use Gulf\Payments\Contracts\Installer\Installable;
+use Gulf\Payments\Installer\AbstractGatewayInstaller;
 use Gulf\Payments\Installer\GatewayInstallerRegistry;
 use Gulf\Payments\Installer\InstallContext;
 use Gulf\Payments\Installer\InstallResult;
 use Gulf\Payments\Support\PresetRegistry;
 use Illuminate\Console\Command;
 use Illuminate\Filesystem\Filesystem;
+use Illuminate\Support\Facades\Process;
 
 use function Laravel\Prompts\multiselect;
 
@@ -26,8 +29,10 @@ use function Laravel\Prompts\multiselect;
  *  3. Per gateway — delegate to Installable::install(), accumulate changes /
  *     notes / errors, print them, and exit non-zero if any gateway errored.
  *
- * Every step is idempotent so a fix-and-rerun is safe, and nothing shells out
- * to composer in CI — the SDK step INSTRUCTS the exact line.
+ * Every step is idempotent so a fix-and-rerun is safe. When a selected gateway
+ * needs a composer SDK (only Stripe today), an INTERACTIVE run OFFERS to run
+ * `composer require` for you (behind a confirm); CI / --no-interaction / --dry-run
+ * keep the safe path and only INSTRUCT the exact line.
  */
 final class InstallCommand extends Command
 {
@@ -138,6 +143,11 @@ final class InstallCommand extends Command
                 $this->renderResult($installer->label().' stubs', $stubResult);
                 $ok = $ok && $stubResult->ok();
             }
+
+            // v2.5.x DX: in an interactive run, OFFER to `composer require` any SDK
+            // the gateway declared but that is missing (Stripe's stripe/stripe-php) —
+            // the install NOTE already printed the exact line for CI / declined runs.
+            $this->maybeInstallComposerPackages($ctx, $installer);
 
             $ok = $ok && $result->ok();
         }
@@ -297,6 +307,78 @@ final class InstallCommand extends Command
         }
 
         return $ok;
+    }
+
+    /**
+     * Offer to run `composer require` for any SDK a gateway declared but that is not
+     * yet present. INTERACTIVE terminals only (a TTY the operator can confirm at) —
+     * CI / --no-interaction / --dry-run keep the safe instruct-only path (the exact
+     * line was already printed as a note). Each missing package is a separate confirm
+     * so the operator stays in control, and a failed/declined install never aborts
+     * the rest of the run.
+     */
+    private function maybeInstallComposerPackages(InstallContext $ctx, Installable $installer): void
+    {
+        if ($ctx->dryRun || ! $ctx->interactive || ! $installer instanceof AbstractGatewayInstaller) {
+            return;
+        }
+
+        foreach ($installer->missingComposerPackages() as $package => $version) {
+            $requirement = "{$package}:{$version}";
+
+            if (! $this->confirm("{$installer->label()} needs {$package}. Run `composer require {$requirement}` now?", true)) {
+                $this->line("  <fg=gray>-</> Skipped. Install it yourself when ready: composer require {$requirement}");
+
+                continue;
+            }
+
+            $this->runComposerRequire($ctx, $requirement);
+        }
+    }
+
+    /**
+     * Shell out to composer for a single requirement, streaming its output. A failure
+     * is reported (with the manual fallback line) but never aborts the install.
+     */
+    private function runComposerRequire(InstallContext $ctx, string $requirement): void
+    {
+        $command = $this->composerCommand($ctx, ['require', $requirement]);
+
+        $this->components->info('Running: '.implode(' ', $command));
+
+        $result = Process::path($ctx->basePath)
+            ->forever()
+            ->run($command, function (string $type, string $buffer): void {
+                $this->output->write($buffer);
+            });
+
+        if ($result->successful()) {
+            $this->components->info("Installed {$requirement}.");
+
+            return;
+        }
+
+        $this->components->error(
+            "`composer require {$requirement}` failed (exit code {$result->exitCode()}). Run it manually."
+        );
+    }
+
+    /**
+     * Build the composer invocation as an argv ARRAY (never a shell string — a version
+     * constraint like "^16.0" must not be shell-interpreted; `^` is an escape char on
+     * Windows cmd): a project-local composer.phar via the current PHP binary if present,
+     * else `composer` on PATH.
+     *
+     * @param  list<string>  $args
+     * @return list<string>
+     */
+    private function composerCommand(InstallContext $ctx, array $args): array
+    {
+        $phar = $ctx->path('composer.phar');
+
+        $prefix = $ctx->files->exists($phar) ? [PHP_BINARY, $phar] : ['composer'];
+
+        return array_merge($prefix, $args);
     }
 
     /**

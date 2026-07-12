@@ -5,6 +5,22 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.1] — 2026-07-12
+
+### Changed — installer DX: `payments:install` offers to install a gateway SDK for you
+
+- **`payments:install --gateway=stripe`** now, in an **interactive** run, detects that
+  `stripe/stripe-php` is missing and — behind a **confirm** — runs
+  `composer require stripe/stripe-php:^16.0` for you (streaming composer's output), instead
+  of only printing the line. CI / `--no-interaction` / `--dry-run` keep the safe
+  instruct-only path (they never shell out), and declining the prompt still surfaces the
+  exact command to run yourself. The SDK stays **out** of the package's own `require`, so the
+  four HTTP-only gateways (Paymob / MyFatoorah / Tabby / Tamara) remain zero-dependency.
+- New `AbstractGatewayInstaller::missingComposerPackages()` (the declared-but-absent SDKs);
+  the command runs the composer invocation as an argv array (so a `^`-prefixed version
+  constraint is never shell-interpreted, incl. on Windows) via a project-local `composer.phar`
+  or `composer` on PATH. `install()` itself still never shells out.
+
 ## [2.5.0] — 2026-07-12
 
 **Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman) — the package's FIFTH and FINAL real

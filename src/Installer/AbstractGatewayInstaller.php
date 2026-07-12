@@ -175,12 +175,11 @@ abstract class AbstractGatewayInstaller implements Installable
     /**
      * SDK-presence probe (SPEC §7.3 step 3). Handles the missing-package branch:
      * present → true; missing → record the exact composer line onto the result as
-     * an INSTRUCTION for the operator to run. The package never shells out to
-     * composer in any run mode (interactive, local or CI); the wording of the note
-     * only varies for clarity.
-     *
-     * This method records the required composer line onto the result and returns
-     * true when the SDK is already present.
+     * an INSTRUCTION. THIS method never shells out — it only records the line. The
+     * install COMMAND then decides: an INTERACTIVE run OFFERS to run it for the
+     * operator (behind a confirm, via missingComposerPackages()); CI /
+     * --no-interaction / --dry-run keep the instruct-only path. Returns true when
+     * the SDK is already present.
      */
     protected function ensureComposerPackages(InstallContext $ctx, InstallResult $result): bool
     {
@@ -197,14 +196,36 @@ abstract class AbstractGatewayInstaller implements Installable
             if ($ctx->shouldInstructComposer()) {
                 $result->addNote("Run this to install the {$this->label()} SDK: {$line}");
             } else {
-                // Interactive local run: still only INSTRUCT — the package never
-                // shells out to composer. The exact line is surfaced so the
-                // operator can run it themselves.
+                // Interactive local run: record the line; the install COMMAND then
+                // offers to run it (behind a confirm). If the operator declines, this
+                // surfaced line is how they run it themselves.
                 $result->addNote("Install the {$this->label()} SDK with: {$line}");
             }
         }
 
         return $allPresent;
+    }
+
+    /**
+     * The composer packages this gateway DECLARES (composerRequires()) that are NOT
+     * yet present in the host app. The install COMMAND uses this to OFFER to run
+     * `composer require` for the operator in an interactive run; install() itself
+     * still never shells out (it only records the instruction, for CI / non-interactive
+     * runs). Empty for the zero-dependency drivers (Paymob / MyFatoorah / Tabby / Tamara).
+     *
+     * @return array<string, string> package => version-constraint
+     */
+    public function missingComposerPackages(): array
+    {
+        $missing = [];
+
+        foreach ($this->composerRequires() as $package => $version) {
+            if (! $this->packageInstalled($package)) {
+                $missing[$package] = $version;
+            }
+        }
+
+        return $missing;
     }
 
     /**

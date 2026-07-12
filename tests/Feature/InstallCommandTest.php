@@ -8,6 +8,7 @@ use Gulf\Payments\Installer\GatewayInstallerRegistry;
 use Gulf\Payments\Tests\Support\MissingSdkInstaller;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Filesystem\Filesystem;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
 
 /*
@@ -161,6 +162,47 @@ it('instructs (does not shell out) when a gateway SDK is missing in CI', functio
     $this->artisan('payments:install', ['--gateway' => ['fakegw'], '--no-interaction' => true])
         ->expectsOutputToContain('composer require vendor/definitely-not-installed:^1.0')
         ->assertExitCode(0);
+});
+
+it('reports a missing gateway SDK via missingComposerPackages(); a zero-dep gateway reports none', function (): void {
+    // Stripe's SDK is present in the dev environment, so nothing is missing there;
+    // the fake gateway's SDK is guaranteed absent.
+    expect((new StripeInstaller)->missingComposerPackages())->toBe([])
+        ->and((new MissingSdkInstaller)->missingComposerPackages())
+        ->toBe(['vendor/definitely-not-installed' => '^1.0']);
+});
+
+it('OFFERS to run composer require for a missing SDK in an interactive run (confirm yes)', function (): void {
+    $this->registry->register(new MissingSdkInstaller);
+    Process::fake();
+
+    $this->artisan('payments:install', ['--gateway' => ['fakegw']])
+        ->expectsConfirmation(
+            'Fake Gateway needs vendor/definitely-not-installed. Run `composer require vendor/definitely-not-installed:^1.0` now?',
+            'yes',
+        )
+        ->assertExitCode(0);
+
+    Process::assertRan(function ($process): bool {
+        $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+        return str_contains($cmd, 'require') && str_contains($cmd, 'vendor/definitely-not-installed:^1.0');
+    });
+});
+
+it('does NOT shell out when the operator declines the composer prompt', function (): void {
+    $this->registry->register(new MissingSdkInstaller);
+    Process::fake();
+
+    $this->artisan('payments:install', ['--gateway' => ['fakegw']])
+        ->expectsConfirmation(
+            'Fake Gateway needs vendor/definitely-not-installed. Run `composer require vendor/definitely-not-installed:^1.0` now?',
+            'no',
+        )
+        ->expectsOutputToContain('Install it yourself when ready: composer require vendor/definitely-not-installed:^1.0')
+        ->assertExitCode(0);
+
+    Process::assertNothingRan();
 });
 
 it('publishes an optional schema module via --with', function (): void {
