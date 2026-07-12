@@ -34,6 +34,8 @@ use Gulf\Payments\Gateways\Stripe\StripeInstaller;
 use Gulf\Payments\Gateways\Stripe\StripeServiceProvider;
 use Gulf\Payments\Gateways\Tabby\TabbyInstaller;
 use Gulf\Payments\Gateways\Tabby\TabbyServiceProvider;
+use Gulf\Payments\Gateways\Tamara\TamaraInstaller;
+use Gulf\Payments\Gateways\Tamara\TamaraServiceProvider;
 use Gulf\Payments\Installer\Console\InstallCommand;
 use Gulf\Payments\Installer\GatewayInstallerRegistry;
 use Gulf\Payments\Repositories\EloquentPaymentRepository;
@@ -292,6 +294,16 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.tabby') !== null) {
             $this->app->register(TabbyServiceProvider::class);
         }
+
+        // v2.5.0 (Tamara): the standalone Tamara provider (its own config VO +
+        // parser/mapper/verifier/driver bindings), registered ONLY when the additive
+        // tamara gateway block is present — mirroring the Stripe/Paymob/MyFatoorah/Tabby
+        // guards exactly, so a Stripe-only (or any non-Tamara) install is byte-identical.
+        // This provider is ALSO where the authorise-seam reactor listener is registered
+        // (TamaraServiceProvider::boot), so a non-Tamara install registers zero listeners.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.tamara') !== null) {
+            $this->app->register(TamaraServiceProvider::class);
+        }
     }
 
     /**
@@ -324,6 +336,13 @@ class PaymentsServiceProvider extends ServiceProvider
             // API-webhook-registration / base-URL / test-credential setup notes before the
             // commented gateway block is uncommented (no runtime driver dependency).
             $registry->register($app->make(TabbyInstaller::class));
+
+            // v2.5.0 (Tamara): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=tamara` writes the TAMARA_* env keys + prints
+            // the webhook / queue-worker / Authorization-header / reconcile setup notes
+            // before the commented gateway block is uncommented (no runtime driver
+            // dependency).
+            $registry->register($app->make(TamaraInstaller::class));
 
             return $registry;
         });

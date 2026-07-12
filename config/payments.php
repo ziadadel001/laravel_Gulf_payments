@@ -435,6 +435,54 @@ return [
         //     ],
         // ],
 
+        // Tamara (BNPL — Saudi Arabia / UAE / Bahrain / Kuwait / Oman) — the package's
+        // 5th and FINAL driver (hosted checkout + a webhook-driven merchant-authorise
+        // seam + manual capture + cancel-as-void + post-capture refund + webhook/return
+        // confirmation). Uses the `hosted_checkout` flow (point a flow block's 'gateway'
+        // at 'tamara'). Shipped COMMENTED like the tabby/myfatoorah stubs: an opt-in
+        // template the installer (`payments:install --gateway=tamara`) activates.
+        // Environment IS the host: sandbox api-sandbox.tamara.co (the default) vs
+        // production api.tamara.co — set TAMARA_BASE_URL consciously for live.
+        // 'tamara' => [
+        //     'driver' => \Gulf\Payments\Gateways\Tamara\TamaraGateway::class,
+        //     'api_token' => env('TAMARA_API_TOKEN'),                 // Bearer on every call
+        //     // The Notification Token is the HS256 secret Tamara signs every webhook's
+        //     // tamaraToken JWT with (issued beside the API Token in the Partners Portal).
+        //     'notification_token' => env('TAMARA_NOTIFICATION_TOKEN'),
+        //     'base_url' => env('TAMARA_BASE_URL', 'https://api-sandbox.tamara.co'),
+        //     'currencies' => ['SAR', 'AED', 'BHD', 'KWD', 'OMR'],    // config DATA, fast-fail pre-HTTP
+        //     // THE AUTHORISE SEAM: when true (the DEFAULT) the package reacts to the
+        //     // order_approved webhook by calling POST /orders/{id}/authorise from a
+        //     // QUEUED listener (a queue worker is required). Set false ONLY if you
+        //     // enabled Tamara's merchant-side auto-authorisation or authorise manually —
+        //     // an order left un-authorised wedges at 'approved' and EXPIRES after 72h.
+        //     // Default-ON: TRUE unless you explicitly opt out. resolveAutoAuthorise()
+        //     // honors env()'s "true"/"false"→bool coercion, maps a blank/absent value to
+        //     // the default-ON seam, and reads "0"/"no"/"off" as a false opt-out (§8.1).
+        //     // (A naive (bool)/string comparison mishandles either a blank OR an env-false.)
+        //     'auto_authorise' => \Gulf\Payments\Gateways\Tamara\TamaraConfig::resolveAutoAuthorise(env('TAMARA_AUTO_AUTHORISE')),
+        //     'timeout' => env('TAMARA_TIMEOUT', 30),
+        //     // One-time zero-code defaults: Tamara's /checkout body requires consumer/
+        //     // shipping/item data the package's FlowContext does not carry. Fill these
+        //     // ONCE; override per-charge via ->withGatewayOptions().
+        //     'defaults' => [
+        //         'consumer_email' => env('TAMARA_DEFAULT_CONSUMER_EMAIL'),
+        //         'phone_number' => env('TAMARA_DEFAULT_PHONE'),      // REQUIRED by Tamara; Customer has no phone
+        //         'country_code' => null,                             // null => derived from currency (SAR→SA …)
+        //         'first_name' => null, 'last_name' => null,          // fallbacks for name splitting
+        //         'shipping_address' => [
+        //             'line1' => '', 'line2' => '', 'city' => '', 'region' => '',
+        //             'postal_code' => '', 'country_code' => null,    // null => the derived country
+        //         ],
+        //         'item_name' => 'Order', 'item_type' => 'Physical',
+        //         'description' => 'Order payment',
+        //         'locale' => 'en_US',                                // or ar_SA
+        //         'shipping_company' => null,                         // capture shipping_info
+        //         'refund_comment' => null,                           // default refund comment
+        //         'notification_url' => null,                         // null => {app}/{webhooks.prefix}/tamara
+        //     ],
+        // ],
+
     ],
 
     /*

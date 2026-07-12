@@ -1,0 +1,21 @@
+use App\Http\Controllers\Payments\TamaraReturnController;
+use Illuminate\Support\Facades\Route;
+
+/*
+ * OPT-IN Tamara RETURN (browser redirect) route published by
+ * `php artisan payments:install --gateway=tamara --stubs`.
+ *
+ * gulf/payments can answer the return itself at
+ * GET /payments/webhook/tamara/return (enable
+ * config('payments.webhooks.return_url_enabled')). Keep this fragment only if you
+ * published the opt-in TamaraReturnController to render your own success / pending
+ * page. Point Tamara's merchant_url (success / failure / cancel) at this URI.
+ *
+ * Note: Tamara's POST webhook (/payments/webhook/tamara) stays authoritative for
+ * payment status — this GET route is UX only, and its integrity signal is a
+ * server-side GET /orders/{id} retrieve (the redirect itself is unsigned; the order
+ * id is recovered from ?order_id or the baked ?tamara_ref, never trusted directly).
+ */
+Route::get('payments/return/tamara', TamaraReturnController::class)
+    ->middleware('web')
+    ->name('payments.return.tamara');

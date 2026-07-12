@@ -44,7 +44,7 @@ final class PaymentStateMachine
     private const ALLOWED = [
         'created' => ['requires_action', 'processing', 'authorized', 'requires_capture', 'succeeded', 'failed', 'canceled', 'expired'],
         'requires_action' => ['processing', 'authorized', 'requires_capture', 'succeeded', 'failed', 'canceled', 'expired'],
-        'processing' => ['succeeded', 'authorized', 'requires_capture', 'failed', 'canceled'],
+        'processing' => ['succeeded', 'authorized', 'requires_capture', 'failed', 'canceled', 'expired'],
         'authorized' => ['requires_capture', 'succeeded', 'canceled', 'failed'],
         'requires_capture' => ['succeeded', 'canceled', 'failed'],
         'succeeded' => ['partially_refunded', 'refunded', 'disputed'],

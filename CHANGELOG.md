@@ -5,6 +5,149 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] — 2026-07-12
+
+**Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman) — the package's FIFTH and FINAL real
+gateway**, and the ONLY one that required an additive shared-code change: the
+**webhook-driven merchant-authorise seam**. The customer finishes Tamara's hosted BNPL page
+(`approved`); then the *merchant* must fire an outbound `POST /orders/{order_id}/authorise`
+in reaction to the `order_approved` WEBHOOK (not the browser return), within 72h, or the
+order wedges at `approved` and expires, uncapturable. The package delivers that as a
+**post-commit, config-gated, QUEUED reactor**. The frozen `GatewayDriver` contract stays
+**byte-identical**, `NormalizedEvent` grows nothing, and `WebhookController` /
+`PaymentTransitioner` / `ReconcilePendingPayments` are **untouched**; the ONE shared edit is a
+single additive state-machine edge. Every existing driver (Stripe, Paymob, MyFatoorah, Tabby,
+Fake) behaves identically, and no composer package is added (the driver rides
+`Concerns\SendsHttpRequests`; the HS256 JWT verify is hand-rolled). Every disclaim is loud
+(`supports()` honesty + a boot-time `ConfigValidator` failure), never silent.
+
+### Added — the webhook-driven-authorise seam (generic, reusable)
+
+- **`Contracts\SupportsOrderAuthorization`** — an OPTIONAL side-interface
+  (`authorizeOrder(string): GatewayResponse`) for a gateway whose lifecycle contains a
+  post-approval merchant-authorisation step that must fire as an OUTBOUND COMMAND in reaction
+  to a webhook. It is `instanceof`-gated exactly like `SupportsReturnConfirmation` /
+  `SupportsConnectedAccountScoping` and gets **NO `Capability` case** (appending one would force
+  `StripeGateway`'s blanket-true `supports()` to silently claim a capability it does not
+  implement — the exact dishonesty the package forbids). The primitive is contractually a PURE
+  outbound command: it writes NOTHING to the local ledger; state progression arrives solely via
+  the gateway's own later webhook / `retrieve()`.
+- **`Listeners\AuthorizeApprovedOrder`** — the package's FIRST self-listener: a generic,
+  post-commit, config-gated **QUEUED** reactor on the EXISTING `PaymentProcessing` event (no new
+  status, no new event). `shouldQueue()` reads the per-gateway `auto_authorise` flag at
+  dispatch time (so Stripe/Paymob/MyFatoorah/Tabby `Processing` events enqueue NOTHING);
+  `handle()` re-reads the FRESH row (skips unless still `Processing`), gates on
+  `instanceof SupportsOrderAuthorization`, and fires the pure `authorizeOrder()` — a
+  `PaymentDeclinedException` (already-authorised) is caught benignly, a
+  `GatewayUnavailableException` (transport/5xx) propagates for queue retry (`tries=3`,
+  `backoff=[60,600,3600]`). It writes NOTHING, so the `order_authorised` webhook is the SOLE
+  applier and `PaymentAuthorized` fires exactly once (deterministically — a reactor write would
+  double-emit nondeterministically against `emitFor()`'s missing `from===to` guard). Registered
+  ONLY by the config-gated `TamaraServiceProvider::boot()`, so a non-Tamara install registers
+  nothing and stays byte-identical.
+- **The ONE constitution edit** — `'expired'` appended to `PaymentStateMachine`'s
+  `ALLOWED['processing']` (+ the verbatim `StateMachineTest` mirror). It carries the 72h
+  `approved → expired` path (`Processing == Tamara 'approved'`); widening-only and provably inert
+  for the other four gateways (any reachable `Processing → Expired` they produce is currently a
+  silently-DROPPED wedge — the edit is a latent-gap FIX, the Wave-1 refund-reversal-edges
+  precedent). A comment-only amendment in `HostedCheckoutFlow` retires the now-false
+  "state machine forbids Processing → Expired" clause; behavior unchanged.
+
+### Added — Tamara driver
+
+- **`TamaraGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation,
+  SupportsOrderAuthorization`) built against Tamara's REST API (single Bearer `api_token`;
+  environment IS the host — sandbox `api-sandbox.tamara.co` (the default) vs production
+  `api.tamara.co`, no `test_mode` flag). `createCheckoutSession` → `POST /checkout` → a hosted
+  BNPL redirect (`ActionType::Redirect` to `checkout_url`); `authorizeOrder` →
+  `POST /orders/{id}/authorise` (the seam command); `capture` → `POST /payments/capture` **then a
+  required `GET /orders/{id}`** returning the **cumulative** `captured_amount` (full →
+  `Succeeded`, partial stays `RequiresCapture`); `void` → `POST /orders/{id}/cancel` + retrieve
+  (full cancel → `Canceled`); `refund` → `POST /payments/simplified-refund/{id}` returning the
+  **increment** (the manager accumulates); `retrieve` → `GET /orders/{id}`.
+- **Hand-rolled HS256 JWT webhook verification** (`TamaraJwtVerifier`) — Tamara signs every
+  webhook with a `tamaraToken` JWT (HS256, key = the Notification Token). The verify is
+  header-only (`Authorization: Bearer` — the query copy never reaches the parser), fails
+  **closed** on an empty secret (`missing_webhook_secret`), and closes the three hand-rolled-JWT
+  footguns: `alg:none` and RS256→HS256 key-confusion are rejected via a strict `alg === 'HS256'`
+  check BEFORE any HMAC work, and the signature compare is always `hash_equals`. **No
+  `firebase/php-jwt` — zero new Composer dependencies.**
+- **Webhook-as-signal → retrieve → normalize** — the webhook body's `data[]` amounts are
+  documented-untrustworthy, so `parseWebhook()` verifies the `tamaraToken`, resolves `order_id`,
+  and does an outbound `GET /orders/{id}` (safe: it runs BEFORE the ingest transaction, holding no
+  lock — exactly why a parser READ is fine while the authorise WRITE needs the reactor). One
+  `fromOrder()` normalize owner serves the webhook AND the retrieve-confirmed browser return, so
+  the return **collapses onto the webhook's dedupe slot** (a fixed `EventDedup` sentinel replaces
+  the timestamp axis Tamara does not share, plus a cumulative capture/refund/cancel discriminator).
+- **RETRIEVE-based browser return (no repository coupling)** — unlike Tabby, Tamara has a
+  first-class by-reference GET, so `parseReturn()` recovers the order gateway-side (`?order_id`,
+  or the baked `?tamara_ref` → `GET /merchants/orders/reference-id/{ref}`) — no
+  `PaymentRepository` constructor dependency.
+- **Single-axis reference model** — the ledger row is keyed on the Tamara `order_id` (returned
+  synchronously by `POST /checkout`) and NEVER re-keyed; `alternateReferences` is always `[]`, so
+  the shared ingress alternate-reference loop never runs (byte-identical).
+- **`TamaraStatusMapper`** — ONE case-folded table (Tamara spells multi-word statuses
+  inconsistently) that fails LOUD (`UnmappedGatewayStatus`) on the unknown. `approved → Processing`
+  (NOT a success state — funds are not held, the merchant `authorise` is pending, which is exactly
+  what the seam reacts to); `authorised`/`partially_captured`/`updated → RequiresCapture`;
+  `fully_captured → Succeeded`; `expired → Expired` (reachable from `new` AND from `approved` via
+  the new edge). No new `PaymentStatus` case.
+- **`TamaraErrorMapper`** — status-code-first with an `operation` hint: `409` on cancel →
+  `cancel_not_authorised` (MUST-NOT-retry — "authorise first"); 4xx on authorise →
+  `order_not_authorisable` (the reactor treats this decline-class as benign-final); capture/refund
+  precondition conflicts → `capture_not_authorised` / `refund_not_captured`; 401/403 → config error
+  with a token/host-pairing hint. Customer eligibility decline is NEVER routed here (it is an async
+  `declined` order status).
+- **`TamaraConfig`** — `api_token` (Bearer) + `notification_token` (the HS256 secret) + `base_url`
+  (sandbox default, `rtrim`) + a **currency allow-list** (`SAR/AED/BHD/KWD/OMR` default, enforced
+  as a fast-fail `GatewayConfigurationException` before any HTTP) + **`auto_authorise` (default
+  TRUE** — a default-false driver would wedge every payment at `approved`; safe in both Tamara
+  modes) + the one-time `tamara.defaults` zero-code block.
+- **The 3-tier zero-code strategy** — synthesized defaults (Tier 1) + the one-time
+  `tamara.defaults` block (Tier 2, incl. the Tamara-REQUIRED `phone_number` the FlowContext does
+  not carry) + per-charge `->withGatewayOptions([...])` (Tier 3), with the **protected driver-owned
+  keys** (`total_amount`, `shipping_amount`, `tax_amount`, `order_reference_id`, `merchant_url`)
+  re-asserted AFTER the merge. Honestly framed as the slightly-weaker "zero per-charge code + a
+  one-time block" claim; a currency→country fallback map (`SAR→SA …`) fills `country_code`.
+- **Reconcile safety net — ZERO job changes (emergent)** — a stuck `Processing` row re-emits
+  `PaymentProcessing` (the authorise re-trigger surface); a 72h `approved → expired` is detected via
+  the new edge; a stuck `Created` checkout picks up `declined → Failed` / `expired → Expired` (the
+  PRIMARY decline/expire mechanism, since `order_declined`/`order_expired` webhooks are unconfirmed).
+- **`TamaraServiceProvider`** — config-gated auto-registration (registered by
+  `PaymentsServiceProvider` ONLY when the `gateways.tamara` block is present, mirroring the four
+  existing guards), whose `boot()` is the sole sanctioned registration of the seam reactor listener.
+- **`TamaraInstaller`** (`payments:install --gateway=tamara`) — zero composer requires, the four
+  `TAMARA_*` env keys, an opt-in `TamaraReturnController` return stub (`--stubs`), and setup notes
+  covering the webhook registration (`order_approved` MANDATORY), the **required queue worker**, the
+  **`Authorization`-header preservation** deployment caveat (Apache `CGIPassAuth On`), the
+  ≤10-minute reconcile cadence, the per-region base URL + sandbox default, and the `auto_authorise`
+  choice.
+- **Config + docs** — a shipped-commented `gateways.tamara` block in `config/payments.php`
+  (incl. `auto_authorise` default true), a README gateway-matrix row + Tamara section, and
+  [`docs/gateways/tamara.md`](docs/gateways/tamara.md) (capability/disclaim table, the authorise
+  seam + sequence, the one state-machine edge, the JWT verify + operational requirements, the
+  capture-cumulative/refund-increment asymmetry, the 3-tier zero-code claim, the reconcile safety
+  net, and Open Decisions 1–8 with loud sandbox-verify notes).
+
+### Tests
+
+- `tests/Feature/Conformance/TamaraDriverConformanceTest.php` — the inherited conformance kit: the
+  disclaim half (CreateIntent/Authorize throw), status-mapping totality, the single-axis reference
+  round-trip, and the retrieve-based return+webhook eventId **collapse** (Assertion 5b).
+- `tests/Feature/TamaraDriverFlowTest.php` — end-to-end through the real plumbing: initiate → row
+  keyed on `order_id` → `order_approved` webhook → `Processing` → the reactor fires
+  `authorizeOrder()` → `order_authorised` → `RequiresCapture` (**exactly ONE** `PaymentAuthorized`)
+  → full/partial capture → void (+ the 409-in-approved `cancel_not_authorised` branch) → partial+full
+  refund → the retrieve-confirmed return collapse → bad-JWT 400 → the hostile-`gatewayOptions` guard
+  → disclaimed flow fails at boot.
+- `tests/Feature/TamaraReconcileTest.php` — the emergent safety net: stuck-Processing → approved
+  re-emit / authorised → RequiresCapture / expired → Expired (the new edge); stuck-Created →
+  declined/expired.
+- `tests/Unit/AuthorizeApprovedOrderTest.php` — the seam reactor: `shouldQueue` gating (false for
+  the other four gateways, true for tamara+auto_authorise), the fresh-status/instanceof skips, the
+  no-ledger-write property, decline-benign vs transport-rethrow.
+- `tests/Unit/Tamara{Config,StatusMapper,JwtVerifier,ErrorMapper,WebhookParser,Installer}Test.php`.
+
 ## [2.4.0] — 2026-07-12
 
 **Tabby (BNPL — KSA / UAE / Kuwait) — the package's FOURTH real gateway**, and the

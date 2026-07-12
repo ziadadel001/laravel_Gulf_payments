@@ -23,9 +23,10 @@ a `suggest` dependency, pulled in on demand by `php artisan payments:install`. A
 project that never selects Stripe never drags `stripe/stripe-php` into its
 `vendor/`. Every optional schema module and business preset is opt-in too —
 with everything left at its default the package runs on 2 tables and makes
-zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is gateway #2, and
-**MyFatoorah (Kuwait / GCC / MENA)** is gateway #3 — the proof the config-driven
-architecture generalizes (see [Gateways](#gateways)).
+zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is #2,
+**MyFatoorah (Kuwait / GCC / MENA)** is #3, **Tabby (BNPL — KSA / UAE / Kuwait)** is #4,
+and **Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5 — the proof the
+config-driven architecture generalizes (see [Gateways](#gateways)).
 
 ## Zero-code Stripe in 5 minutes
 
@@ -1170,7 +1171,7 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 
 ## Gateways
 
-Four real drivers ship today; each is one driver class + one config block. Adding a
+Five real drivers ship today; each is one driver class + one config block. Adding a
 gateway never touches the frozen `GatewayDriver` contract.
 
 | Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
@@ -1179,6 +1180,7 @@ gateway never touches the frozen `GatewayDriver` contract.
 | **Paymob** | Egypt / KSA / UAE / Oman | `hosted_checkout` (Unified Intention API → Unified Checkout redirect) | capture / void / refund (full + partial) | Webhook (authoritative) **+** browser return | [`docs/gateways/paymob.md`](docs/gateways/paymob.md) |
 | **MyFatoorah** | Kuwait / KSA / UAE / Qatar / Bahrain / Oman / Jordan / Egypt | `hosted_checkout` (v2 `SendPayment` → hosted invoice redirect; KNET, mada, cards, Apple Pay) | refund (full + partial + repeated partial) | Webhook V2 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md) |
 | **Tabby** | KSA / UAE / Kuwait | `hosted_checkout` (BNPL pay-in-4 → hosted-page redirect; auth lands `RequiresCapture`) | capture (full + partial, on fulfillment) / void (close) / refund (post-close) | Webhook — static shared-secret header (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tabby.md`](docs/gateways/tabby.md) |
+| **Tamara** | KSA / UAE / Bahrain / Kuwait / Oman | `hosted_checkout` (BNPL → hosted-page redirect; `order_approved` → a **webhook-driven authorise** seam → `RequiresCapture`) | capture (full + partial) / void (cancel) / refund (post-capture) | Webhook — hand-rolled HS256 JWT (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tamara.md`](docs/gateways/tamara.md) |
 
 ### Paymob (Egypt / MENA)
 
@@ -1312,6 +1314,62 @@ cards, connect — is disclaimed **loudly** via `supports()` + a boot-time
 `ConfigValidator` failure. The static-header verification, the required-`reference_id`
 idempotency, the currency allow-list, the 3-tier zero-code strategy, and the
 sandbox-verify Open Decisions are in [`docs/gateways/tabby.md`](docs/gateways/tabby.md).
+
+### Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)
+
+Tamara is the package's **fifth and final** real gateway (v2.5.0) — and the only one that
+required an **additive shared-code change**: the **webhook-driven merchant-authorise
+seam**. The customer finishes Tamara's hosted BNPL page (**`approved`**); then the
+*merchant* must fire `POST /orders/{id}/authorise` in reaction to the **`order_approved`
+webhook** (not the browser return) or the order wedges at `approved` and **expires at
+72h**. The package delivers that as a **post-commit, config-gated, queued reactor**, after
+which the payment lands **`RequiresCapture`**. Like the other regional drivers it is
+**additive and zero-new-dependency** (the HS256 JWT verify is hand-rolled), so the Stripe
+path stays byte-identical.
+
+```bash
+php artisan payments:install --gateway=tamara   # writes the TAMARA_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.tamara block, then:
+'flows' => [
+    'pay_link_tamara' => [
+        'gateway' => 'tamara',
+        'strategy' => 'hosted_checkout',
+        'params' => ['mode' => 'payment'],
+    ],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_tamara')
+    ->charge(Money::of('300.00', 'SAR'))
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the Tamara hosted BNPL page
+
+// later, on fulfillment:
+Payments::capture($payment);                // collect the money → Succeeded
+```
+
+The lifecycle is `hosted_checkout` → `order_approved` webhook lands **`Processing`** → the
+config-gated **queued reactor** (`Listeners\AuthorizeApprovedOrder`, on the existing
+`PaymentProcessing` event, gated by the per-gateway **`auto_authorise`** flag — default
+**true**) fires `POST /orders/{id}/authorise` → `order_authorised` webhook lands
+**`RequiresCapture`** → `Payments::capture()` (cumulative) → cancel-as-void /
+post-capture refund (increment). The reactor is a **pure outbound command** — it writes
+nothing to the ledger, so the webhook stays the sole applier and `PaymentAuthorized` fires
+exactly once. Webhook verification is a **hand-rolled HS256 JWT** (the `tamaraToken`, signed
+with your Notification Token; an empty secret fails **closed**; the token is header-only, so
+preserve `Authorization` at your web server). **A queue worker is required** (the reactor is
+queued) and `ReconcilePendingPayments` is the authorise / decline / 72h-expiry backstop. The
+ledger is **single-axis** (`order_id`, never re-keyed). Everything Tamara does not do —
+`payment_intent`/`authorize_capture` (its authorise is the webhook-driven side-interface, not
+the sync primitive), saved cards, connect — is disclaimed **loudly** via `supports()` + a
+boot-time `ConfigValidator` failure. The authorise seam, the single additive state-machine
+edge, the capture-cumulative/refund-increment asymmetry, and the sandbox-verify Open
+Decisions are in [`docs/gateways/tamara.md`](docs/gateways/tamara.md).
 
 ## Architecture
 
