@@ -20,6 +20,8 @@ use Stripe\PaymentIntent;
 use Stripe\Refund;
 use Stripe\Service\PaymentIntentService;
 use Stripe\Service\RefundService;
+use Stripe\Service\SetupIntentService;
+use Stripe\SetupIntent;
 use Stripe\StripeClient;
 
 function gwFixture(string $name): array
@@ -618,4 +620,78 @@ it('an exception during a scoped op still CLEARS the scope (finally) — the nex
 
     expect($captured[0])->toBe(['idempotency_key' => 'cap:acct_seller:pi_x:full', 'stripe_account' => 'acct_seller'])
         ->and($captured[1])->toBe(['idempotency_key' => 'cap:pi_x:full']);   // scope was NOT stranded by the throw
+});
+
+// --- v2.1 MF-6: the `sca` flow param → payment_method_options.card.request_three_d_secure ---
+
+it('sca => any forces request_three_d_secure = any on the PaymentIntent payload', function () {
+    $captured = null;
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('create')
+        ->once()
+        ->andReturnUsing(function ($params, $opts) use (&$captured) {
+            $captured = $params;
+
+            return PaymentIntent::constructFrom(gwFixture('payment_intent_succeeded'));
+        });
+
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $gateway->createIntent(ctx(Money::of('125.00', 'USD'), ['params' => ['sca' => 'any']]));
+
+    expect($captured['payment_method_options'])->toBe(['card' => ['request_three_d_secure' => 'any']]);
+});
+
+it('an absent sca param omits payment_method_options entirely (Stripe automatic default)', function () {
+    $captured = null;
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('create')
+        ->once()
+        ->andReturnUsing(function ($params, $opts) use (&$captured) {
+            $captured = $params;
+
+            return PaymentIntent::constructFrom(gwFixture('payment_intent_succeeded'));
+        });
+
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $gateway->createIntent(ctx(Money::of('125.00', 'USD')));
+
+    expect($captured)->not->toHaveKey('payment_method_options');
+});
+
+it('sca => required omits payment_method_options (only any is wired)', function () {
+    $captured = null;
+    $service = Mockery::mock(PaymentIntentService::class);
+    $service->shouldReceive('create')
+        ->once()
+        ->andReturnUsing(function ($params, $opts) use (&$captured) {
+            $captured = $params;
+
+            return PaymentIntent::constructFrom(gwFixture('payment_intent_succeeded'));
+        });
+
+    [$gateway] = makeGateway(['paymentIntents' => $service]);
+
+    $gateway->createIntent(ctx(Money::of('125.00', 'USD'), ['params' => ['sca' => 'required']]));
+
+    expect($captured)->not->toHaveKey('payment_method_options');
+});
+
+it('sca => any is honored on the SetupIntent payload too (save_card symmetry)', function () {
+    $captured = null;
+    $service = Mockery::mock(SetupIntentService::class);
+    $service->shouldReceive('create')
+        ->once()
+        ->andReturnUsing(function ($params, $opts) use (&$captured) {
+            $captured = $params;
+
+            return SetupIntent::constructFrom(['id' => 'seti_1', 'object' => 'setup_intent', 'status' => 'requires_payment_method']);
+        });
+
+    [$gateway] = makeGateway(['setupIntents' => $service]);
+
+    $gateway->createSetupIntent(ctx(Money::ofMinor(0, 'USD'), ['params' => ['sca' => 'any']]));
+
+    expect($captured['payment_method_options'])->toBe(['card' => ['request_three_d_secure' => 'any']]);
 });

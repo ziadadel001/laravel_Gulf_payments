@@ -11,7 +11,9 @@ use Gulf\Payments\Contracts\ConfigPreset;
  *
  * Tunes the shipped 'book_pay_later' flow's hold window for a typical
  * rental/appointment cadence and suggests a tighter expire cadence so holds
- * release promptly.
+ * release promptly. The 48h `hold_for` is stamped onto expires_at when the hold
+ * is created, so the ExpireHeldPayments sweep auto-voids config-only — no
+ * ->expiresIn() call needed (an explicit ->expiresIn() still overrides it).
  */
 final class BookingsPreset implements ConfigPreset
 {

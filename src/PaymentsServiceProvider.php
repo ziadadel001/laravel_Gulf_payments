@@ -26,8 +26,16 @@ use Gulf\Payments\Flows\HostedCheckoutFlow;
 use Gulf\Payments\Flows\PaymentIntentFlow;
 use Gulf\Payments\Flows\RecurringFlow;
 use Gulf\Payments\Flows\SaveCardFlow;
+use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahInstaller;
+use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahServiceProvider;
+use Gulf\Payments\Gateways\Paymob\PaymobInstaller;
+use Gulf\Payments\Gateways\Paymob\PaymobServiceProvider;
 use Gulf\Payments\Gateways\Stripe\StripeInstaller;
 use Gulf\Payments\Gateways\Stripe\StripeServiceProvider;
+use Gulf\Payments\Gateways\Tabby\TabbyInstaller;
+use Gulf\Payments\Gateways\Tabby\TabbyServiceProvider;
+use Gulf\Payments\Gateways\Tamara\TamaraInstaller;
+use Gulf\Payments\Gateways\Tamara\TamaraServiceProvider;
 use Gulf\Payments\Installer\Console\InstallCommand;
 use Gulf\Payments\Installer\GatewayInstallerRegistry;
 use Gulf\Payments\Repositories\EloquentPaymentRepository;
@@ -262,6 +270,40 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.stripe') !== null) {
             $this->app->register(StripeServiceProvider::class);
         }
+
+        // v2.2.0 (Paymob): the standalone Paymob provider (its own config VO +
+        // driver bindings), registered ONLY when the additive paymob gateway block
+        // is present — mirroring the Stripe guard exactly, so a Stripe-only install
+        // is byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.paymob') !== null) {
+            $this->app->register(PaymobServiceProvider::class);
+        }
+
+        // v2.3.0 (MyFatoorah): the standalone MyFatoorah provider (its own config VO
+        // + parser/mapper/driver bindings), registered ONLY when the additive
+        // myfatoorah gateway block is present — mirroring the Stripe/Paymob guards
+        // exactly, so a Stripe-only (or Stripe+Paymob) install is byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.myfatoorah') !== null) {
+            $this->app->register(MyFatoorahServiceProvider::class);
+        }
+
+        // v2.4.0 (Tabby): the standalone Tabby provider (its own config VO +
+        // parser/mapper/verifier/driver bindings), registered ONLY when the additive
+        // tabby gateway block is present — mirroring the Stripe/Paymob/MyFatoorah guards
+        // exactly, so a Stripe-only (or Stripe+Paymob+MyFatoorah) install is byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.tabby') !== null) {
+            $this->app->register(TabbyServiceProvider::class);
+        }
+
+        // v2.5.0 (Tamara): the standalone Tamara provider (its own config VO +
+        // parser/mapper/verifier/driver bindings), registered ONLY when the additive
+        // tamara gateway block is present — mirroring the Stripe/Paymob/MyFatoorah/Tabby
+        // guards exactly, so a Stripe-only (or any non-Tamara) install is byte-identical.
+        // This provider is ALSO where the authorise-seam reactor listener is registered
+        // (TamaraServiceProvider::boot), so a non-Tamara install registers zero listeners.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.tamara') !== null) {
+            $this->app->register(TamaraServiceProvider::class);
+        }
     }
 
     /**
@@ -276,6 +318,31 @@ class PaymentsServiceProvider extends ServiceProvider
             if ($app->make(ConfigRepository::class)->get('payments.gateways.stripe') !== null) {
                 $registry->register($app->make(StripeInstaller::class));
             }
+
+            // v2.2.0 (Paymob): registered UNCONDITIONALLY so
+            // `payments:install --gateway=paymob` works even before the commented
+            // gateway block is uncommented (the installer is what writes the env
+            // keys + prints the setup notes; it has no runtime driver dependency).
+            $registry->register($app->make(PaymobInstaller::class));
+
+            // v2.3.0 (MyFatoorah): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=myfatoorah` writes the MYFATOORAH_* env
+            // keys + prints the portal/webhook/base-URL setup notes before the
+            // commented gateway block is uncommented (no runtime driver dependency).
+            $registry->register($app->make(MyFatoorahInstaller::class));
+
+            // v2.4.0 (Tabby): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=tabby` writes the TABBY_* env keys + prints the
+            // API-webhook-registration / base-URL / test-credential setup notes before the
+            // commented gateway block is uncommented (no runtime driver dependency).
+            $registry->register($app->make(TabbyInstaller::class));
+
+            // v2.5.0 (Tamara): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=tamara` writes the TAMARA_* env keys + prints
+            // the webhook / queue-worker / Authorization-header / reconcile setup notes
+            // before the commented gateway block is uncommented (no runtime driver
+            // dependency).
+            $registry->register($app->make(TamaraInstaller::class));
 
             return $registry;
         });
@@ -381,7 +448,7 @@ class PaymentsServiceProvider extends ServiceProvider
 
         $all = [];
 
-        foreach (['customers', 'vault', 'refunds', 'disputes', 'line_items', 'ledger', 'audit', 'payouts', 'fees', 'subscriptions', 'connected_accounts'] as $module) {
+        foreach (array_keys(SchemaFeatures::MODULE_TABLES) as $module) {
             $dir = $base.'/'.$module;
             $this->publishes([$dir => $target], 'payments-'.str_replace('_', '-', $module).'-migrations');
             $all[$dir] = $target;

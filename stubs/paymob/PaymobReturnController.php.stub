@@ -1,0 +1,46 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use Gulf\Payments\Facades\Payments;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+/**
+ * OPT-IN Paymob RETURN (browser redirect) controller published by
+ * `php artisan payments:install --gateway=paymob --stubs`.
+ *
+ * Paymob's server-to-server webhook (POST /payments/webhook/paymob) is the
+ * AUTHORITATIVE source of payment status; this browser redirect is UX only. The
+ * recommended web-app wiring is to point Paymob's Redirection URL at THIS
+ * controller, which:
+ *   1. hands the verified query to the driver (HMAC-SHA512 checked; a bad/absent
+ *      hmac throws WebhookSignatureException => 400 — never trust the redirect),
+ *   2. then sends the customer to your own success / pending page.
+ *
+ * A headless app can instead point the Redirection URL straight at the package's
+ * own GET /payments/webhook/paymob/return route (enabled via
+ * config('payments.webhooks.return_url_enabled')), which answers a bare 200.
+ *
+ * Delete this file if you do not need a custom return page.
+ */
+final class PaymobReturnController
+{
+    public function __invoke(Request $request): RedirectResponse
+    {
+        $driver = Payments::gateway('paymob');
+
+        // Verifies the flat query HMAC and normalizes the return event.
+        $event = $driver->parseReturn($request->query(), $request->headers->all());
+
+        // The webhook remains authoritative; this is UX. Route the customer to
+        // the right page based on the normalized status. Adjust to your app.
+        if ($event !== null && $event->status->isSuccessful()) {
+            return redirect()->route('checkout.success');
+        }
+
+        return redirect()->route('checkout.pending');
+    }
+}

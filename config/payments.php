@@ -181,6 +181,23 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Disputes
+    |--------------------------------------------------------------------------
+    |
+    | Behavior of the optional disputes module (payments:install --with=disputes).
+    |
+    | 'evidence_reminder_hours' (default 24): how many hours before a dispute's
+    | evidence_due_by the RemindDisputeEvidence sweep flags it as due-soon. Wider
+    | windows warn earlier. Only used when the dispute_reminder cron is scheduled.
+    |
+    */
+
+    'disputes' => [
+        'evidence_reminder_hours' => env('PAYMENTS_DISPUTE_EVIDENCE_REMINDER_HOURS', 24),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Logging
     |--------------------------------------------------------------------------
     |
@@ -342,6 +359,130 @@ return [
 
         // 'paypal' => ['driver' => PayPalGateway::class, ...],
 
+        // Paymob (Egypt / KSA / UAE / Oman) — the package's 2nd real driver
+        // (hosted checkout + refunds + capture/void + browser-return ingress).
+        // Shipped COMMENTED like the paypal stub: an opt-in template the installer
+        // (`payments:install --gateway=paymob`) activates. Uncomment + fill the env
+        // keys to enable. Region IS the base URL; test vs live is the KEYS, not the
+        // URL — so there is deliberately no test_mode flag.
+        // 'paymob' => [
+        //     'driver' => \Gulf\Payments\Gateways\Paymob\PaymobGateway::class,
+        //     'secret_key' => env('PAYMOB_SECRET_KEY'),   // sk_test_/sk_live_ — intention + refund/void/capture
+        //     'public_key' => env('PAYMOB_PUBLIC_KEY'),   // pk_ — checkout URL only
+        //     'api_key' => env('PAYMOB_API_KEY'),         // LEGACY — retrieve()/inquiry only; optional
+        //     'hmac_secret' => env('PAYMOB_HMAC_SECRET'), // Dashboard → Developers → Webhooks
+        //     'base_url' => env('PAYMOB_BASE_URL', 'https://accept.paymob.com'),
+        //     // Region base URLs: accept.paymob.com (EG) | ksa.paymob.com (SA) |
+        //     // uae.paymob.com (AE) | oman.paymob.com (OM).
+        //     'integration_ids' => [
+        //         'card' => env('PAYMOB_INTEGRATION_CARD'),     // int; the default payment_methods entry
+        //         'wallet' => env('PAYMOB_INTEGRATION_WALLET'), // optional; appended when set
+        //     ],
+        //     'timeout' => env('PAYMOB_TIMEOUT', 30),
+        // ],
+
+        // MyFatoorah (Kuwait / GCC / MENA aggregator — KNET, mada, cards, Apple Pay)
+        // — the package's 3rd driver (hosted checkout + refunds + webhook/return
+        // confirmation). Shipped COMMENTED like the paymob stub: an opt-in template
+        // the installer (`payments:install --gateway=myfatoorah`) activates. Uncomment
+        // + fill the env keys to enable. The API token is COUNTRY-SCOPED and the
+        // base_url must match its country. Sandbox is a DIFFERENT HOST (apitest) — so
+        // test vs live is the token AND the URL (there is deliberately no test_mode flag).
+        // 'myfatoorah' => [
+        //     'driver' => \Gulf\Payments\Gateways\MyFatoorah\MyFatoorahGateway::class,
+        //     'api_token' => env('MYFATOORAH_API_TOKEN'),           // Bearer; portal → Integration Settings → API Key
+        //     'webhook_secret' => env('MYFATOORAH_WEBHOOK_SECRET'), // portal → Webhook Settings (V2; mandatory)
+        //     'base_url' => env('MYFATOORAH_BASE_URL', 'https://apitest.myfatoorah.com'),
+        //     // Live hosts: KWT/BHR/JOR/OMN https://api.myfatoorah.com | UAE https://api-ae.myfatoorah.com
+        //     // KSA https://api-sa.myfatoorah.com | QAT https://api-qa.myfatoorah.com | EGY https://api-eg.myfatoorah.com
+        //     'timeout' => env('MYFATOORAH_TIMEOUT', 30),
+        // ],
+
+        // Tabby (BNPL — KSA / UAE / Kuwait) — the package's 4th driver (hosted checkout
+        // + manual capture on fulfillment + close-as-void + refund-post-close + webhook/
+        // return confirmation). Uses the `hosted_checkout` flow (point a flow block's
+        // 'gateway' at 'tabby'). Shipped COMMENTED like the paymob/myfatoorah stubs: an
+        // opt-in template the installer (`payments:install --gateway=tabby`) activates.
+        // Uncomment + fill the env keys to enable. Environment is the KEY PREFIX
+        // (sk_test_ / sk_live_) — same host either way. Region IS the base URL:
+        // api.tabby.ai (UAE/KWT) vs api.tabby.sa (KSA).
+        // 'tabby' => [
+        //     'driver' => \Gulf\Payments\Gateways\Tabby\TabbyGateway::class,
+        //     'secret_key' => env('TABBY_SECRET_KEY'),           // Bearer on every call
+        //     'merchant_code' => env('TABBY_MERCHANT_CODE'),     // issued by your Tabby account manager
+        //     // Webhook verification is a STATIC shared-secret header (not HMAC): you choose
+        //     // BOTH the header name and the random value when registering the webhook with
+        //     // Tabby; Tabby echoes them verbatim on every delivery.
+        //     'webhook_secret' => env('TABBY_WEBHOOK_SECRET'),   // the header VALUE (generate a long random string)
+        //     'webhook_secret_header' => env('TABBY_WEBHOOK_SECRET_HEADER', 'X-Tabby-Webhook-Secret'), // the header TITLE
+        //     'base_url' => env('TABBY_BASE_URL', 'https://api.tabby.ai'), // KSA: https://api.tabby.sa
+        //     // Currency allow-list — CONFIG DATA, not code (Tabby's documented enum is
+        //     // AED/SAR/KWD; do not add others without confirming with Tabby).
+        //     'currencies' => ['AED', 'SAR', 'KWD'],
+        //     'timeout' => env('TABBY_TIMEOUT', 30),
+        //     // One-time zero-code defaults: Tabby's checkout body requires buyer/order/
+        //     // history/shipping data the package's FlowContext does not carry. Fill these
+        //     // ~5 static lines ONCE; override per-charge via ->withGatewayOptions().
+        //     'defaults' => [
+        //         'buyer_email' => env('TABBY_DEFAULT_BUYER_EMAIL'),   // syntactically valid fallback email
+        //         'buyer_phone' => env('TABBY_DEFAULT_BUYER_PHONE'),   // Tabby mask, e.g. 500000001
+        //         'shipping' => ['city' => '', 'address' => '', 'zip' => ''],
+        //         'registered_since' => null,   // null => now (ISO 8601)
+        //         'loyalty_level' => 0,
+        //         'item_title' => 'Order',
+        //         'item_category' => 'general',
+        //         'lang' => 'en',
+        //     ],
+        // ],
+
+        // Tamara (BNPL — Saudi Arabia / UAE / Bahrain / Kuwait / Oman) — the package's
+        // 5th and FINAL driver (hosted checkout + a webhook-driven merchant-authorise
+        // seam + manual capture + cancel-as-void + post-capture refund + webhook/return
+        // confirmation). Uses the `hosted_checkout` flow (point a flow block's 'gateway'
+        // at 'tamara'). Shipped COMMENTED like the tabby/myfatoorah stubs: an opt-in
+        // template the installer (`payments:install --gateway=tamara`) activates.
+        // Environment IS the host: sandbox api-sandbox.tamara.co (the default) vs
+        // production api.tamara.co — set TAMARA_BASE_URL consciously for live.
+        // 'tamara' => [
+        //     'driver' => \Gulf\Payments\Gateways\Tamara\TamaraGateway::class,
+        //     'api_token' => env('TAMARA_API_TOKEN'),                 // Bearer on every call
+        //     // The Notification Token is the HS256 secret Tamara signs every webhook's
+        //     // tamaraToken JWT with (issued beside the API Token in the Partners Portal).
+        //     'notification_token' => env('TAMARA_NOTIFICATION_TOKEN'),
+        //     'base_url' => env('TAMARA_BASE_URL', 'https://api-sandbox.tamara.co'),
+        //     'currencies' => ['SAR', 'AED', 'BHD', 'KWD', 'OMR'],    // config DATA, fast-fail pre-HTTP
+        //     // THE AUTHORISE SEAM: when true (the DEFAULT) the package reacts to the
+        //     // order_approved webhook by calling POST /orders/{id}/authorise from a
+        //     // QUEUED listener (a queue worker is required). Set false ONLY if you
+        //     // enabled Tamara's merchant-side auto-authorisation or authorise manually —
+        //     // an order left un-authorised wedges at 'approved' and EXPIRES after 72h.
+        //     // Default-ON: TRUE unless you explicitly opt out. resolveAutoAuthorise()
+        //     // honors env()'s "true"/"false"→bool coercion, maps a blank/absent value to
+        //     // the default-ON seam, and reads "0"/"no"/"off" as a false opt-out (§8.1).
+        //     // (A naive (bool)/string comparison mishandles either a blank OR an env-false.)
+        //     'auto_authorise' => \Gulf\Payments\Gateways\Tamara\TamaraConfig::resolveAutoAuthorise(env('TAMARA_AUTO_AUTHORISE')),
+        //     'timeout' => env('TAMARA_TIMEOUT', 30),
+        //     // One-time zero-code defaults: Tamara's /checkout body requires consumer/
+        //     // shipping/item data the package's FlowContext does not carry. Fill these
+        //     // ONCE; override per-charge via ->withGatewayOptions().
+        //     'defaults' => [
+        //         'consumer_email' => env('TAMARA_DEFAULT_CONSUMER_EMAIL'),
+        //         'phone_number' => env('TAMARA_DEFAULT_PHONE'),      // REQUIRED by Tamara; Customer has no phone
+        //         'country_code' => null,                             // null => derived from currency (SAR→SA …)
+        //         'first_name' => null, 'last_name' => null,          // fallbacks for name splitting
+        //         'shipping_address' => [
+        //             'line1' => '', 'line2' => '', 'city' => '', 'region' => '',
+        //             'postal_code' => '', 'country_code' => null,    // null => the derived country
+        //         ],
+        //         'item_name' => 'Order', 'item_type' => 'Physical',
+        //         'description' => 'Order payment',
+        //         'locale' => 'en_US',                                // or ar_SA
+        //         'shipping_company' => null,                         // capture shipping_info
+        //         'refund_comment' => null,                           // default refund comment
+        //         'notification_url' => null,                         // null => {app}/{webhooks.prefix}/tamara
+        //     ],
+        // ],
+
     ],
 
     /*
@@ -352,6 +493,19 @@ return [
     | A flow binds a named orchestration STRATEGY to a gateway plus data-only
     | 'params'. Correctness lives in the strategy class, never in this array.
     | Three flows ship as sensible defaults; apps may rename or duplicate them.
+    |
+    | 'sca' (payment_intent / save_card): the 3D-Secure request policy. 'any'
+    | requests 3DS on every charge (Stripe request_three_d_secure => 'any');
+    | 'required' (or omitted) leaves Stripe's automatic engine to decide. A
+    | config-only 3DS control — no custom gateway needed.
+    |
+    | 'gateway_options' (any flow): a RESERVED per-flow passthrough array of
+    | gateway-specific request fields (e.g. receipt_email, statement_descriptor,
+    | statement_descriptor_suffix, description, payment_method_types; on pay_link:
+    | customer_email, allow_promotion_codes). Its keys are merged verbatim into
+    | the gateway payload with NO translation — bounded and documented-unportable
+    | by design. The facade equivalent is ->withGatewayOptions([...]), which wins
+    | over these config values on a key conflict. See docs for per-flow examples.
     |
     */
 

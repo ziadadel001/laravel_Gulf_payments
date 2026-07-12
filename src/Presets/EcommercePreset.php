@@ -10,11 +10,11 @@ use Gulf\Payments\Contracts\ConfigPreset;
  * "ecommerce" — one-off card checkout, optionally hosted (pay-by-link/redirect).
  *
  * The fragment only touches vocabulary that already exists in
- * config/payments.php: it adds a 'checkout' flow entry (hosted redirect
- * checkout, once the integrator registers the 'hosted_checkout' strategy —
- * see FABLE_ROADMAP.md's hosted_checkout item) and suggests reconcile/expire
- * cron cadences. It never flips config('payments.schedule.auto_register') —
- * that boolean stays the app's explicit decision.
+ * config/payments.php: it adds a 'checkout' flow entry (the shipped
+ * 'hosted_checkout' strategy — Stripe Checkout / pay-by-link) and suggests
+ * reconcile/expire cron cadences. It never flips
+ * config('payments.schedule.auto_register') — that boolean stays the app's
+ * explicit decision.
  */
 final class EcommercePreset implements ConfigPreset
 {
@@ -39,11 +39,17 @@ final class EcommercePreset implements ConfigPreset
                         'capture' => 'automatic',
                         'confirmation' => 'automatic',
                         'sca' => 'required',
+                        // Add a card-statement descriptor (or any other Stripe
+                        // request field) config-only via the gateway_options
+                        // passthrough — no custom flow strategy needed:
+                        //   'gateway_options' => [
+                        //       'statement_descriptor' => 'ACME STORE',
+                        //       'receipt_email' => 'orders@acme.test',
+                        //   ],
                     ],
                 ],
-                // Redirect / pay-by-link checkout (needs the 'hosted_checkout'
-                // strategy registered — see FABLE_ROADMAP.md). Inert config data
-                // until that strategy exists; safe to ship either way.
+                // Redirect / pay-by-link checkout via the shipped
+                // 'hosted_checkout' strategy (Stripe Checkout / pay-by-link).
                 'checkout' => [
                     'gateway' => 'stripe',
                     'strategy' => 'hosted_checkout',

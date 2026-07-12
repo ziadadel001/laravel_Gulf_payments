@@ -5,7 +5,451 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] — Unreleased
+## [2.5.0] — 2026-07-12
+
+**Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman) — the package's FIFTH and FINAL real
+gateway**, and the ONLY one that required an additive shared-code change: the
+**webhook-driven merchant-authorise seam**. The customer finishes Tamara's hosted BNPL page
+(`approved`); then the *merchant* must fire an outbound `POST /orders/{order_id}/authorise`
+in reaction to the `order_approved` WEBHOOK (not the browser return), within 72h, or the
+order wedges at `approved` and expires, uncapturable. The package delivers that as a
+**post-commit, config-gated, QUEUED reactor**. The frozen `GatewayDriver` contract stays
+**byte-identical**, `NormalizedEvent` grows nothing, and `WebhookController` /
+`PaymentTransitioner` / `ReconcilePendingPayments` are **untouched**; the ONE shared edit is a
+single additive state-machine edge. Every existing driver (Stripe, Paymob, MyFatoorah, Tabby,
+Fake) behaves identically, and no composer package is added (the driver rides
+`Concerns\SendsHttpRequests`; the HS256 JWT verify is hand-rolled). Every disclaim is loud
+(`supports()` honesty + a boot-time `ConfigValidator` failure), never silent.
+
+### Added — the webhook-driven-authorise seam (generic, reusable)
+
+- **`Contracts\SupportsOrderAuthorization`** — an OPTIONAL side-interface
+  (`authorizeOrder(string): GatewayResponse`) for a gateway whose lifecycle contains a
+  post-approval merchant-authorisation step that must fire as an OUTBOUND COMMAND in reaction
+  to a webhook. It is `instanceof`-gated exactly like `SupportsReturnConfirmation` /
+  `SupportsConnectedAccountScoping` and gets **NO `Capability` case** (appending one would force
+  `StripeGateway`'s blanket-true `supports()` to silently claim a capability it does not
+  implement — the exact dishonesty the package forbids). The primitive is contractually a PURE
+  outbound command: it writes NOTHING to the local ledger; state progression arrives solely via
+  the gateway's own later webhook / `retrieve()`.
+- **`Listeners\AuthorizeApprovedOrder`** — the package's FIRST self-listener: a generic,
+  post-commit, config-gated **QUEUED** reactor on the EXISTING `PaymentProcessing` event (no new
+  status, no new event). `shouldQueue()` reads the per-gateway `auto_authorise` flag at
+  dispatch time (so Stripe/Paymob/MyFatoorah/Tabby `Processing` events enqueue NOTHING);
+  `handle()` re-reads the FRESH row (skips unless still `Processing`), gates on
+  `instanceof SupportsOrderAuthorization`, and fires the pure `authorizeOrder()` — a
+  `PaymentDeclinedException` (already-authorised) is caught benignly, a
+  `GatewayUnavailableException` (transport/5xx) propagates for queue retry (`tries=3`,
+  `backoff=[60,600,3600]`). It writes NOTHING, so the `order_authorised` webhook is the SOLE
+  applier and `PaymentAuthorized` fires exactly once (deterministically — a reactor write would
+  double-emit nondeterministically against `emitFor()`'s missing `from===to` guard). Registered
+  ONLY by the config-gated `TamaraServiceProvider::boot()`, so a non-Tamara install registers
+  nothing and stays byte-identical.
+- **The ONE constitution edit** — `'expired'` appended to `PaymentStateMachine`'s
+  `ALLOWED['processing']` (+ the verbatim `StateMachineTest` mirror). It carries the 72h
+  `approved → expired` path (`Processing == Tamara 'approved'`); widening-only and provably inert
+  for the other four gateways (any reachable `Processing → Expired` they produce is currently a
+  silently-DROPPED wedge — the edit is a latent-gap FIX, the Wave-1 refund-reversal-edges
+  precedent). A comment-only amendment in `HostedCheckoutFlow` retires the now-false
+  "state machine forbids Processing → Expired" clause; behavior unchanged.
+
+### Added — Tamara driver
+
+- **`TamaraGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation,
+  SupportsOrderAuthorization`) built against Tamara's REST API (single Bearer `api_token`;
+  environment IS the host — sandbox `api-sandbox.tamara.co` (the default) vs production
+  `api.tamara.co`, no `test_mode` flag). `createCheckoutSession` → `POST /checkout` → a hosted
+  BNPL redirect (`ActionType::Redirect` to `checkout_url`); `authorizeOrder` →
+  `POST /orders/{id}/authorise` (the seam command); `capture` → `POST /payments/capture` **then a
+  required `GET /orders/{id}`** returning the **cumulative** `captured_amount` (full →
+  `Succeeded`, partial stays `RequiresCapture`); `void` → `POST /orders/{id}/cancel` + retrieve
+  (full cancel → `Canceled`); `refund` → `POST /payments/simplified-refund/{id}` returning the
+  **increment** (the manager accumulates); `retrieve` → `GET /orders/{id}`.
+- **Hand-rolled HS256 JWT webhook verification** (`TamaraJwtVerifier`) — Tamara signs every
+  webhook with a `tamaraToken` JWT (HS256, key = the Notification Token). The verify is
+  header-only (`Authorization: Bearer` — the query copy never reaches the parser), fails
+  **closed** on an empty secret (`missing_webhook_secret`), and closes the three hand-rolled-JWT
+  footguns: `alg:none` and RS256→HS256 key-confusion are rejected via a strict `alg === 'HS256'`
+  check BEFORE any HMAC work, and the signature compare is always `hash_equals`. **No
+  `firebase/php-jwt` — zero new Composer dependencies.**
+- **Webhook-as-signal → retrieve → normalize** — the webhook body's `data[]` amounts are
+  documented-untrustworthy, so `parseWebhook()` verifies the `tamaraToken`, resolves `order_id`,
+  and does an outbound `GET /orders/{id}` (safe: it runs BEFORE the ingest transaction, holding no
+  lock — exactly why a parser READ is fine while the authorise WRITE needs the reactor). One
+  `fromOrder()` normalize owner serves the webhook AND the retrieve-confirmed browser return, so
+  the return **collapses onto the webhook's dedupe slot** (a fixed `EventDedup` sentinel replaces
+  the timestamp axis Tamara does not share, plus a cumulative capture/refund/cancel discriminator).
+- **RETRIEVE-based browser return (no repository coupling)** — unlike Tabby, Tamara has a
+  first-class by-reference GET, so `parseReturn()` recovers the order gateway-side (`?order_id`,
+  or the baked `?tamara_ref` → `GET /merchants/orders/reference-id/{ref}`) — no
+  `PaymentRepository` constructor dependency.
+- **Single-axis reference model** — the ledger row is keyed on the Tamara `order_id` (returned
+  synchronously by `POST /checkout`) and NEVER re-keyed; `alternateReferences` is always `[]`, so
+  the shared ingress alternate-reference loop never runs (byte-identical).
+- **`TamaraStatusMapper`** — ONE case-folded table (Tamara spells multi-word statuses
+  inconsistently) that fails LOUD (`UnmappedGatewayStatus`) on the unknown. `approved → Processing`
+  (NOT a success state — funds are not held, the merchant `authorise` is pending, which is exactly
+  what the seam reacts to); `authorised`/`partially_captured`/`updated → RequiresCapture`;
+  `fully_captured → Succeeded`; `expired → Expired` (reachable from `new` AND from `approved` via
+  the new edge). No new `PaymentStatus` case.
+- **`TamaraErrorMapper`** — status-code-first with an `operation` hint: `409` on cancel →
+  `cancel_not_authorised` (MUST-NOT-retry — "authorise first"); 4xx on authorise →
+  `order_not_authorisable` (the reactor treats this decline-class as benign-final); capture/refund
+  precondition conflicts → `capture_not_authorised` / `refund_not_captured`; 401/403 → config error
+  with a token/host-pairing hint. Customer eligibility decline is NEVER routed here (it is an async
+  `declined` order status).
+- **`TamaraConfig`** — `api_token` (Bearer) + `notification_token` (the HS256 secret) + `base_url`
+  (sandbox default, `rtrim`) + a **currency allow-list** (`SAR/AED/BHD/KWD/OMR` default, enforced
+  as a fast-fail `GatewayConfigurationException` before any HTTP) + **`auto_authorise` (default
+  TRUE** — a default-false driver would wedge every payment at `approved`; safe in both Tamara
+  modes) + the one-time `tamara.defaults` zero-code block.
+- **The 3-tier zero-code strategy** — synthesized defaults (Tier 1) + the one-time
+  `tamara.defaults` block (Tier 2, incl. the Tamara-REQUIRED `phone_number` the FlowContext does
+  not carry) + per-charge `->withGatewayOptions([...])` (Tier 3), with the **protected driver-owned
+  keys** (`total_amount`, `shipping_amount`, `tax_amount`, `order_reference_id`, `merchant_url`)
+  re-asserted AFTER the merge. Honestly framed as the slightly-weaker "zero per-charge code + a
+  one-time block" claim; a currency→country fallback map (`SAR→SA …`) fills `country_code`.
+- **Reconcile safety net — ZERO job changes (emergent)** — a stuck `Processing` row re-emits
+  `PaymentProcessing` (the authorise re-trigger surface); a 72h `approved → expired` is detected via
+  the new edge; a stuck `Created` checkout picks up `declined → Failed` / `expired → Expired` (the
+  PRIMARY decline/expire mechanism, since `order_declined`/`order_expired` webhooks are unconfirmed).
+- **`TamaraServiceProvider`** — config-gated auto-registration (registered by
+  `PaymentsServiceProvider` ONLY when the `gateways.tamara` block is present, mirroring the four
+  existing guards), whose `boot()` is the sole sanctioned registration of the seam reactor listener.
+- **`TamaraInstaller`** (`payments:install --gateway=tamara`) — zero composer requires, the four
+  `TAMARA_*` env keys, an opt-in `TamaraReturnController` return stub (`--stubs`), and setup notes
+  covering the webhook registration (`order_approved` MANDATORY), the **required queue worker**, the
+  **`Authorization`-header preservation** deployment caveat (Apache `CGIPassAuth On`), the
+  ≤10-minute reconcile cadence, the per-region base URL + sandbox default, and the `auto_authorise`
+  choice.
+- **Config + docs** — a shipped-commented `gateways.tamara` block in `config/payments.php`
+  (incl. `auto_authorise` default true), a README gateway-matrix row + Tamara section, and
+  [`docs/gateways/tamara.md`](docs/gateways/tamara.md) (capability/disclaim table, the authorise
+  seam + sequence, the one state-machine edge, the JWT verify + operational requirements, the
+  capture-cumulative/refund-increment asymmetry, the 3-tier zero-code claim, the reconcile safety
+  net, and Open Decisions 1–8 with loud sandbox-verify notes).
+
+### Tests
+
+- `tests/Feature/Conformance/TamaraDriverConformanceTest.php` — the inherited conformance kit: the
+  disclaim half (CreateIntent/Authorize throw), status-mapping totality, the single-axis reference
+  round-trip, and the retrieve-based return+webhook eventId **collapse** (Assertion 5b).
+- `tests/Feature/TamaraDriverFlowTest.php` — end-to-end through the real plumbing: initiate → row
+  keyed on `order_id` → `order_approved` webhook → `Processing` → the reactor fires
+  `authorizeOrder()` → `order_authorised` → `RequiresCapture` (**exactly ONE** `PaymentAuthorized`)
+  → full/partial capture → void (+ the 409-in-approved `cancel_not_authorised` branch) → partial+full
+  refund → the retrieve-confirmed return collapse → bad-JWT 400 → the hostile-`gatewayOptions` guard
+  → disclaimed flow fails at boot.
+- `tests/Feature/TamaraReconcileTest.php` — the emergent safety net: stuck-Processing → approved
+  re-emit / authorised → RequiresCapture / expired → Expired (the new edge); stuck-Created →
+  declined/expired.
+- `tests/Unit/AuthorizeApprovedOrderTest.php` — the seam reactor: `shouldQueue` gating (false for
+  the other four gateways, true for tamara+auto_authorise), the fresh-status/instanceof skips, the
+  no-ledger-write property, decline-benign vs transport-rethrow.
+- `tests/Unit/Tamara{Config,StatusMapper,JwtVerifier,ErrorMapper,WebhookParser,Installer}Test.php`.
+
+## [2.4.0] — 2026-07-12
+
+**Tabby (BNPL — KSA / UAE / Kuwait) — the package's FOURTH real gateway**, and the
+first honest **manual-capture BNPL** driver. Additive and **zero-new-dependency**: the
+frozen `GatewayDriver` contract stays **byte-identical**, the §5.4 shared webhook
+ingress (`WebhookController`) and `NormalizedEvent` are **untouched**, every existing
+driver (Stripe, Paymob, MyFatoorah, Fake) behaves identically, and no composer package
+is added (the driver rides `Concerns\SendsHttpRequests`). Posture: `hosted_checkout` →
+webhook-landed `RequiresCapture` → explicit `Payments::capture()` on fulfillment →
+close-as-void → refund-post-close → a retrieve-confirmed browser return. Every disclaim
+is loud (`supports()` honesty + a boot-time `ConfigValidator` failure), never silent.
+
+### Added — Tabby driver
+
+- **`TabbyGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`)
+  built against Tabby's **v2 Checkout API** (single Bearer token; environment is the
+  `sk_test_`/`sk_live_` KEY PREFIX, not a flag; region IS the base URL — `api.tabby.ai`
+  UAE/KWT vs `api.tabby.sa` KSA). `createCheckoutSession` → `POST /api/v2/checkout` →
+  a hosted pay-in-4 redirect (`ActionType::Redirect` to the installments `web_url`);
+  `capture` → `POST /captures` **then a required `GET /payments/{id}`** returning the
+  **cumulative** captured total (full auto-closes → `Succeeded`; partial stays
+  `AUTHORIZED` → `RequiresCapture` same-state); `void` → `POST /close` + retrieve
+  (`Canceled` on zero captures, `Succeeded` on partial-then-close); `refund` →
+  `POST /refunds` returning the **increment** (the manager accumulates); `retrieve` →
+  `GET /api/v2/payments/{id}`.
+- **The 200 + `rejected` CLEAN decline** — an ineligible buyer is HTTP `200` with
+  `status:"rejected"` (or `created` without `is_available`/`web_url`), NOT an error:
+  `createCheckoutSession()` returns a `Failed` `GatewayResponse` (no exception), the row
+  lands `Failed`, and the human-readable `rejection_reason` is readable off `raw()`.
+- **Static shared-secret header verification** (`TabbyWebhookVerifier`) — Tabby does NOT
+  sign webhooks; you choose the header NAME + a random VALUE at registration and Tabby
+  echoes them verbatim, so verification is a **constant-time (`hash_equals`) flat
+  compare, NOT an HMAC**. An empty configured secret fails **closed**
+  (`missing_webhook_secret`, before reading the header bag) — the MyFatoorah/Paymob
+  precedent adopted verbatim.
+- **RETRIEVE-based browser return (Design A)** — Tabby gives no return-query contract
+  and warns "never trust the redirect params," so the driver bakes
+  `tabby_ref={reference_id}` onto `merchant_urls` and `parseReturn()` recovers
+  `payment.id` from a read-only `PaymentRepository` ledger lookup, then confirms via a
+  server-side `GET /payments/{id}`. The return and its webhook synthesize the
+  **identical** `EventDedup` id (a fixed sentinel replaces the timestamp axis Tabby does
+  not share, plus a cumulative capture/refund discriminator) → one dedupe slot, applied
+  at most once. Degrades automatically to webhook-authoritative (Design B) when the ref
+  is absent.
+- **Single-axis reference model** — the ledger row is keyed on `payment.id` and NEVER
+  re-keyed; `alternateReferences` is always `[]`, so the shared ingress
+  alternate-reference loop never runs (byte-identical). The session id rides losslessly
+  in `raw()`.
+- **`TabbyStatusMapper`** — ONE case-folded table (webhook lowercase vs REST UPPERCASE),
+  with the overloaded `CLOSED` disambiguated (Σrefunds>0 → `Refunded`, else Σcaptures>0
+  → `Succeeded`, else → `Canceled`); the separate `fromCreateSession` eligibility axis;
+  fails LOUD (`UnmappedGatewayStatus`) on the unknown. `AUTHORIZED` lands
+  `RequiresCapture` (Paymob's precedent for the identical auth-hold condition).
+- **`TabbyErrorMapper`** — `409` → `refund_disputed_conflict` (MUST-NOT-retry, status
+  wins over any message); refund-before-close needles → `refund_not_closed`; 401/403 →
+  config error with a region-pairing hint; other business needles →
+  `business_rule_rejected`; the eligibility rejection is NEVER routed here (it is a
+  200 body branch).
+- **`TabbyConfig`** — the `secret_key`/`merchant_code`/`webhook_secret`(+header)/
+  `base_url`/`timeout` credentials plus a **currency allow-list** (a genuinely new
+  config axis: `AED/SAR/KWD` default, enforced as a fast-fail `GatewayConfigurationException`
+  before any HTTP) and the one-time `tabby.defaults` zero-code block.
+- **Derived `reference_id` idempotency** — the frozen `capture`/`refund` signatures carry
+  no caller key, so the driver derives a deterministic `gp_{sha256}` per logical op
+  (`'full'` amount component keeps a null-amount retry stable); the identical-amount
+  partial-op collision is documented.
+- **The 3-tier zero-code strategy** — synthesized defaults (Tier 1) + the one-time
+  `tabby.defaults` config block (Tier 2, the honest core) + per-charge
+  `->withGatewayOptions([...])` (Tier 3, with the documented merge-site ruling +
+  protected driver-owned keys). Honestly framed as a slightly weaker "zero per-charge
+  code + a one-time block" claim than Stripe/Paymob.
+- **`TabbyServiceProvider`** — config-gated auto-registration (registered by
+  `PaymentsServiceProvider` ONLY when the `gateways.tabby` block is present, mirroring
+  the Stripe/Paymob/MyFatoorah guards exactly).
+- **`TabbyInstaller`** (`payments:install --gateway=tabby`) — zero composer requires,
+  the five `TABBY_*` env keys, an opt-in `TabbyReturnController` return stub (`--stubs`),
+  and setup notes covering the API webhook registration (static header +
+  `X-Merchant-Code`), the region base URLs, the test credentials, and the Open-Decision-1
+  `merchant_urls` query-preservation sandbox-verify caveat.
+- **Config + docs** — a shipped-commented `gateways.tabby` block in `config/payments.php`,
+  a README gateway-matrix row + Tabby section, and
+  [`docs/gateways/tabby.md`](docs/gateways/tabby.md) (capability/disclaim table, the
+  manual-capture lifecycle, the decline path, static-header verify + fail-closed, the
+  honest 3-tier zero-code claim, the currency allow-list, error mapping, and Open
+  Decisions 1–6 with loud sandbox-verify notes).
+
+### Tests
+
+- `tests/Feature/Conformance/TabbyDriverConformanceTest.php` — the inherited conformance
+  kit: the disclaim half (CreateIntent/Authorize throw), both status casings + the three
+  CLOSED disambiguations, the single-axis reference round-trip, and the retrieve-based
+  return+webhook eventId **collapse** (Assertion 5b, over a faked read-only repository).
+- `tests/Feature/TabbyDriverFlowTest.php` — end-to-end through the real plumbing:
+  initiate → row keyed on `payment.id` → 200+rejected clean decline → authorized webhook
+  → `RequiresCapture` → full/partial capture → void → partial+full refund (+ the 409
+  branch) → the retrieve-confirmed return collapse → bad-header 400 → disclaimed flow
+  fails at boot.
+- `tests/Unit/Tabby{Config,StatusMapper,WebhookVerifier,ErrorMapper,WebhookParser,Installer}Test.php`.
+
+## [2.3.0] — 2026-07-12
+
+**MyFatoorah (Kuwait / GCC / MENA aggregator) — the package's THIRD real gateway**, and
+the first realization of the hosted-page-first PSP family. Additive and
+**zero-new-dependency**: the frozen `GatewayDriver` contract stays **byte-identical**,
+every existing driver (Stripe, Paymob, Fake) behaves identically, and no composer
+package is added (the driver rides `Concerns\SendsHttpRequests`). Posture:
+smallest-viable-solid driver — `hosted_checkout` + `refund` (full / partial / repeated
+partial) + Webhook V2 + a retrieve-confirmed browser return. Every disclaim is loud
+(`supports()` honesty + a boot-time `ConfigValidator` failure), never silent.
+
+### Added — MyFatoorah driver
+
+- **`MyFatoorahGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`)
+  built against MyFatoorah's **v2 API** (single Bearer token, no token lifecycle).
+  `createCheckoutSession` → `POST /v2/SendPayment` → a hosted-invoice redirect
+  (`ActionType::Redirect` to `Data.InvoiceURL`); `refund` (full + partial + repeated
+  partial) → `POST /v2/MakeRefund` by `InvoiceId`; `retrieve` → `POST /v2/GetPaymentStatus`.
+  A 2xx envelope with `IsSuccess !== true` is routed through the error mapper exactly
+  like a non-2xx (the v2 `{IsSuccess, Message, ValidationErrors, Data}` discipline).
+- **Event-specific HMAC-SHA256 (base64) Webhook V2 verification** (`MyFatoorahHmac`) —
+  each event type signs its OWN ordered `Key=Value,…` field list (`PAYMENT_FIELDS` /
+  `REFUND_FIELDS`), `hash_equals` compared; a bad/absent `MyFatoorah-Signature` →
+  `WebhookSignatureException` (→ 400). The two payment-event field lists the docs
+  publish conflict (**Open Decision 1**): the field order is isolated to a single const,
+  locked by a worked-example unit test, and carries a loud "verify against your sandbox
+  before production" note in the parser + docs + installer.
+- **RETRIEVE-based browser return** — the `CallBackUrl`/`ErrorUrl` redirect is UNSIGNED
+  (`?paymentId` only), so `parseReturn()` confirms it with a server-side `GetPaymentStatus`
+  (the `SupportsReturnConfirmation` contract's sanctioned "server-side retrieve" integrity
+  signal). The return and the webhook for the same transition synthesize the **identical**
+  `EventDedup` id (a fixed sentinel replaces the timestamp axis MyFatoorah does not share
+  between the two channels) → one dedupe slot, applied at most once.
+- **Single-axis reference model** — the ledger row is keyed on the `InvoiceId` and NEVER
+  re-keyed (`alternateReferences` is always `[]`), so the ingress stays byte-identical.
+- **Two status vocabularies** (`MyFatoorahStatusMapper`) — the webhook vocab
+  (`PAID`/`PENDING`, `SUCCESS`/`FAILED`/`CANCELED`) and the REST inquiry vocab
+  (`Paid`/`Pending`/`Expired`/`Canceled`, `Succss|Success`/`Failed`/`InProgress`) each
+  get their own table; both fail LOUD (`UnmappedGatewayStatus`) on the unrecognized. A
+  webhook `AUTHORIZE` throws (the driver disclaims holds).
+- **Config, provider, installer, docs** — a shipped-commented `gateways.myfatoorah` block;
+  `MyFatoorahConfig` (country-scoped token + per-country `base_url`, sandbox default);
+  a config-gated `MyFatoorahServiceProvider` auto-registered by
+  `PaymentsServiceProvider::registerGatewayProviders()`; `MyFatoorahInstaller`
+  (`payments:install --gateway=myfatoorah`, zero composer requires, opt-in return-controller
+  stub); and [`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md).
+
+### Added — shared v2.3 pre-work (additive, reused by later major-unit gateways)
+
+- **`Data\Money::amount()`** + **`Concerns\ConvertsMoney::toMajorUnits()` /
+  `majorMoneyPayload()`** — the exact-scale decimal MAJOR-unit STRING (`"12.500"` KWD,
+  `"100.00"` USD, `"500"` JPY) a major-unit aggregator wants on the wire. Never a PHP
+  float (no binary-float money); brick/money stays the ISO-4217 precision source of truth.
+
+### Changed
+
+- **Paymob child-callback corroboration (hardening #3)** — a genuinely-signed
+  refund/void/capture child callback carries an UNSIGNED `parent_transaction`; a tampered
+  one could re-point the canonical reference at an unrelated payment row. Now
+  `PaymobWebhookParser` hard-rejects a child event with an empty parent or empty signed
+  `order_id` (Layer 1, always on), and `PaymobGateway` corroborates the pointer against
+  Paymob's own authoritative transaction record fetched by the signed child id (Layer 2)
+  on **both** the webhook (`parseWebhook()`) **and** the browser return (`parseReturn()`),
+  so a signed child callback replayed as a return cannot bypass it (Layer 2 is skipped with
+  a loud warning when `PAYMOB_API_KEY` is unset, per the api-key-optional contract).
+  Confined to the Paymob driver — zero shared-ingress touch.
+- **Provider docblock correction** — `StripeServiceProvider` / `PaymobServiceProvider`
+  now state accurately that they are **auto-registered** by
+  `PaymentsServiceProvider::registerGatewayProviders()` (config-gated), not manually wired.
+
+### Fixed / Security (pre-tag certification hardening)
+
+- **MyFatoorah refund-ledger corruption on repeated partials** — the `REFUND_STATUS_CHANGED`
+  (Code 2) webhook carries a **per-refund** `Amount.ValueInBaseCurrency`, but the ledger slot
+  is **absolute/cumulative** (built for Stripe's cumulative `charge.refunded`). A 2nd+ signed
+  partial-refund webhook would therefore overwrite the accumulated `amount_refunded` with a
+  single refund's value (e.g. `8.000` → `4.000` KWD) and demote `Refunded` → `PartiallyRefunded`.
+  The parser now emits **no** `amountRefunded` on a refund event — it is a status confirmation
+  only; the `MakeRefund` API path owns the authoritative cumulative and `retrieve()`/reconcile
+  backstops portal-initiated refunds. Covered by a flow-level regression test.
+- **Fail-closed on a missing webhook secret (MyFatoorah + Paymob)** — an empty
+  `MYFATOORAH_WEBHOOK_SECRET` / Paymob `hmac_secret` makes HMAC forgeable by anyone
+  (`hash_hmac` with an empty key needs no secret). `MyFatoorahWebhookParser::fromWebhook()`
+  and `PaymobWebhookParser::fromWebhook()`/`fromReturn()` now reject every delivery with
+  `missing_webhook_secret` / `missing_hmac_secret` → 400 before touching the body — matching
+  the long-standing Stripe `no_webhook_secret_configured` precedent. (MyFatoorah's
+  retrieve-based return needs no secret and is unaffected.)
+
+## [2.2.0] — 2026-07-12
+
+**Paymob (Egypt / MENA) — the package's SECOND real gateway.** The proof the
+config-driven, gateway-agnostic architecture generalizes beyond Stripe. Additive and
+**zero-new-dependency**: the frozen `GatewayDriver` contract is **byte-identical**,
+every existing driver (Stripe, Fake) behaves identically, and no composer package is
+added (the driver rides `Concerns\SendsHttpRequests`). Posture: smallest-viable-first
+driver — solid `hosted_checkout` + `refund`/partial + `capture`/`void` + return
+ingress. Every disclaim is loud (`supports()` honesty + a boot-time `ConfigValidator`
+failure), never silent.
+
+### Added — Paymob driver
+
+- **`PaymobGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`)
+  built against Paymob's **Unified Intention API v1** (single secret-key call, no
+  token lifecycle). `createCheckoutSession` → `POST /v1/intention/` → a self-built
+  Unified Checkout redirect (`ActionType::Redirect`); `capture` / `void` / `refund`
+  (full + partial) by transaction id; `retrieve` via the legacy Bearer auth-token
+  (by-txn-id → by-order-id 404 fallback, parent-transaction follow).
+- **HMAC-SHA512 callback verification** (`PaymobHmac`) — the exact documented 20-value
+  concatenation, two key maps (nested POST webhook / flat GET return), `hash_equals`
+  comparison; a bad or absent `hmac` → `WebhookSignatureException` (→ 400).
+- **The reference round-trip model** — the row is keyed on the Paymob **order id** at
+  initiation; the callback's canonical reference is the **transaction id**. Confirmed
+  via the one sanctioned core evolution: `NormalizedEvent` grew a trailing,
+  default-`[]` `$alternateReferences`, and `WebhookController::ingest()` a guarded
+  fallback loop that re-keys the row order-id → txn-id on first confirmation (the same
+  mechanism that upgrades a Stripe `cs_` row to its `pi_`). Every existing driver emits
+  `[]` → the branch never runs → **byte-identical ingress**.
+- **Both confirmation channels collapse onto one dedupe slot** — the browser return
+  (`parseReturn`) and the server webhook (`parseWebhook`) for the same transaction
+  synthesize the identical `EventDedup` id, so the payment is applied at most once.
+- **Config, installer, docs** — a shipped-commented `gateways.paymob` block;
+  `PaymobInstaller` (registered in `payments:install`, `--gateway=paymob`, zero SDK,
+  the six `PAYMOB_*` keys, an opt-in return-forwarding controller stub, dashboard
+  setup notes incl. the four region base URLs); `docs/gateways/paymob.md`.
+- **Honest capability table** — `HostedCheckout` / `Capture` / `PartialCapture` /
+  `Void` / `Refund` / `PartialRefund` / `ThreeDSecure` / `Webhooks` are true;
+  `CreateIntent`, `Authorize`, saved-card/off-session, `RefundManagement`, connect and
+  money-movement are disclaimed (a flow requiring one fails at `ConfigValidator` boot).
+- **Conformance + feature coverage** — `PaymobDriverConformanceTest` (the
+  alternates-aware reference round-trip for BOTH channels + the return/webhook eventId
+  collapse via `returnFixtures()` + the disclaim half of the capability-honesty check,
+  a first) and an end-to-end flow test through the real facade → flow → controller.
+
+### Changed — additive core seam (default-preserving)
+
+- `Data\NormalizedEvent` — trailing `public array $alternateReferences = []` (the
+  class's own sanctioned "append trailing default-valued parameter" evolution).
+- `Webhooks\WebhookController::ingest()` — one guarded alternate-reference fallback
+  loop after the primary/`sessionReference` miss, before the 202-no-consume gate; runs
+  only when alternates are non-empty (Stripe path byte-identical).
+- `Testing\DriverConformanceTest` — Assertion 5 is alternates-aware and a new optional
+  `returnFixtures()` + return/webhook collapse assertion (defaults preserve every
+  existing subclass).
+
+## [2.1.0] — 2026-07-11
+
+Completeness + **zero-code Stripe DX**. A Fable-led discovery → triage → build → judge-QA loop
+closed two acceptance bars: **(1) 100% complete** — zero open correctness/money-safety defects,
+complete opt-in schemas, docs match code; **(2) zero-code Stripe** — every flow and every option
+reachable with only config + facade calls (no application code). All changes are additive /
+opt-in; the frozen `GatewayDriver` contract and the Stripe primitives are **byte-identical** to
+v2.0.0. Six adversarial integrator scenarios pass; the gate is **701 passed / 5 intentional skips
+/ 0 failed**, Larastan L8 clean, Pint clean.
+
+### Added — zero-code DX
+
+- **`gateway_options` passthrough** — the long-tail Stripe escape hatch is now reachable without
+  a custom flow strategy. Per-flow config `params.gateway_options` (array) **and**
+  `PendingPaymentBuilder::withGatewayOptions([...])` (builder wins on conflict) merge into the
+  PaymentIntent / Checkout payload. Base money fields (`amount`, `metadata`, …) are never
+  overridable — a bounded escape hatch, not an option-by-option DSL. Whitelisted in
+  `UnknownFlowParamKeysRule`.
+- **Opt-in browser checkout kit** — `php artisan payments:install --gateway=stripe --stubs`
+  publishes a checkout controller + route stub (**server-authoritative amount**; never an
+  always-on charge route) plus a `stripe-confirm.js` 3DS adapter binding
+  `confirmCardPayment` / `confirmCardSetup` to the confirm-kit events.
+- **Installer surfaces `STRIPE_CONNECT_WEBHOOK_SECRET`** and the `/connect` endpoint when the
+  `connected_accounts` module is installed.
+- **`config('payments.disputes.evidence_reminder_hours')`** (default `24`) — the last hardcoded
+  lifecycle window is now config-driven.
+- **`hold_for` flow param is now live** — `book_pay_later` / the bookings preset derive
+  `expires_at` from the configured `hold_for` interval, so **auto-void works config-only**
+  (`->expiresIn()` still overrides).
+- A canonical **"Zero-code Stripe in 5 minutes"** guide.
+
+### Fixed — correctness & money-safety
+
+- **Deterministic idempotency keys** on the four Connect money-movement primitives
+  (`createTransfer` / `reverseTransfer` / `createPayout` / `refundApplicationFee`), mirroring the
+  `cap:` / `void:` / `refund:` precedent — a transport-level retry no longer double-moves money.
+- **Refund-cancel ledger race** — `RefundManager::cancel()` recomputes the reversal gate from the
+  **fresh persisted refund status under a row lock**, so a cancel racing a
+  `refund.updated(canceled)` webhook decrements `amount_refunded` exactly once (no corruption of
+  an unrelated refund). Plus a forward-ledger replay guard keyed off the row-first
+  `idempotency_key`.
+- **`payment_disputes` gains `reason` + `raw`** (guarded additive migration) — the chargeback
+  reason is now storable/recoverable, and the lossless-`raw` backstop is restored.
+- **`transfers` module publish tag restored** — the `vendor:publish` loop is driven from
+  `SchemaFeatures::MODULE_TABLES` (single source of truth), fixing the missing
+  `payments-transfers-migrations` tag.
+- **`sca` flow param wired** to `payment_method_options.card.request_three_d_secure` (was
+  declared but inert).
+- **Real `StripeWebhookParser` / `StripeStatusMapper` coverage** for `transfer.*` / `customer.*` /
+  `payment_method.*` events + a money-movement conformance hook — a parser regression can no
+  longer silently `200`-ignore those webhooks against a green suite.
+
+### Docs
+
+- README truth pass: the "Deferred" roadmap no longer lists shipped vault/marketplace features;
+  the events reference lists every shipped v2 event; the module count is corrected to **12**;
+  stale preset comments removed.
+
+## [2.0.0] — 2026-07-11
 
 v2.0.0 completes the Stripe surface in additive waves on the frozen v1 core.
 **Wave 1 — Refunds complete. Wave 2 — Customers + vault writeback + `save_card` complete.
@@ -353,7 +797,7 @@ The first stable release: a complete configuration-driven, multi-gateway
 payment orchestration platform for Laravel, with Stripe as gateway #1 — the
 fluent builder, five reference flows, an opt-in universal data model, business
 presets, model traits, a frontend confirm kit, a full diagnostics/scaffolding
-CLI, and a first-class testing fake. 375+ tests.
+CLI, and a first-class testing fake, all backed by a comprehensive test suite.
 
 ### Added
 

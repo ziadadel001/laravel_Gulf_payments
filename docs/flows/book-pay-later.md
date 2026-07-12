@@ -12,6 +12,12 @@ capture. "Book for free" = an authorization hold. Stripe uncaptured
 authorizations live ~7 days; your `expires_at` + the sweeper job enforces a
 tighter product deadline by voiding.
 
+The auto-void deadline is **config-driven**: the flow's `hold_for` interval
+(`24h` by default; `48h` under the `bookings` preset) is stamped onto
+`expires_at` when you create the hold, so the sweeper works with zero extra
+calls. Calling `->expiresIn(...)` on the builder overrides `hold_for` for that
+one hold (builder wins).
+
 ## Config
 
 ```php
@@ -21,11 +27,14 @@ tighter product deadline by voiding.
     'strategy' => 'authorize_capture',
     'params' => [
         'capture' => 'manual',
-        'hold_for' => '24h',
+        'hold_for' => '24h',   // derives expires_at → drives auto-void (config-only)
         'on_expiry' => 'void',
     ],
 ],
 ```
+
+`hold_for` accepts a compact interval — `24h`, `48h`, `90m`, `2d`, `30s`, or a
+combination like `1d12h`.
 
 Required capabilities: `Authorize`, `Capture`, `Void`.
 
@@ -86,6 +95,10 @@ The scheduled `ExpireHeldPayments` job voids every `Authorized` /
 `PaymentManager::void()` → `Canceled` (fires `PaymentCanceled`). A hold captured
 before the sweep is no longer in a holdable state and is skipped by the status
 filter.
+
+`expires_at` is populated automatically from the flow's `hold_for` interval — so
+the auto-void works config-only, without calling `->expiresIn()`. An explicit
+`->expiresIn(...)` still wins when you want a per-hold deadline.
 
 ```php
 use Gulf\Payments\Jobs\ExpireHeldPayments;

@@ -1,0 +1,18 @@
+{
+    "id": "evt_transfer_0000000001",
+    "object": "event",
+    "type": "transfer.created",
+    "created": 1700002000,
+    "data": {
+        "object": {
+            "id": "tr_3Transfer000000001",
+            "object": "transfer",
+            "amount": 9000,
+            "currency": "usd",
+            "amount_reversed": 0,
+            "destination": "acct_seller_0000000001",
+            "transfer_group": "grp_1",
+            "source_transaction": null
+        }
+    }
+}

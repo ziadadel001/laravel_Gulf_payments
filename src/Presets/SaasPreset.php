@@ -9,10 +9,10 @@ use Gulf\Payments\Contracts\ConfigPreset;
 /**
  * "saas" — off-session, recurring month-2+ billing.
  *
- * Adds a 'subscription' flow entry (needs the 'recurring' strategy + the
- * opt-in 'subscriptions' schema module — see FABLE_ROADMAP.md) using only
- * existing config vocabulary. Enabling the subscriptions table itself is a
- * separate, explicit step (config('payments.schema.subscriptions') /
+ * Adds a 'subscription' flow entry (the shipped 'recurring' strategy) using
+ * only existing config vocabulary. Renewal schedule rows still need the opt-in
+ * 'subscriptions' schema module, whose table is a separate, explicit step
+ * (config('payments.schema.subscriptions') /
  * `payments:install --with=subscriptions`) — this preset never flips a schema
  * flag.
  */

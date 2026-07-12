@@ -45,12 +45,12 @@ final class RemindDisputeEvidence implements ShouldQueue
     use SerializesModels;
 
     /**
-     * The reminder look-ahead window. Not config-driven (this wave must not
-     * edit config/payments.php) — the integrator may promote this to a config
-     * key (e.g. 'payments.disputes.evidence_reminder_hours') alongside wiring
-     * the schedule entry; see integratorNotes.
+     * The default reminder look-ahead window, in hours. Overridable via the
+     * 'payments.disputes.evidence_reminder_hours' config key (added by the
+     * config owner) — read at handle() time with this value as the fallback so
+     * an install predating the key keeps today's 24h behavior.
      */
-    private const REMINDER_WINDOW_HOURS = 24;
+    private const DEFAULT_REMINDER_WINDOW_HOURS = 24;
 
     public function handle(SchemaFeatures $schema, Container $container, Dispatcher $events): void
     {
@@ -67,8 +67,11 @@ final class RemindDisputeEvidence implements ShouldQueue
 
         $logger?->info('payments.remind_dispute_evidence.started');
 
+        $configuredHours = config('payments.disputes.evidence_reminder_hours', self::DEFAULT_REMINDER_WINDOW_HOURS);
+        $windowHours = is_numeric($configuredHours) ? (int) $configuredHours : self::DEFAULT_REMINDER_WINDOW_HOURS;
+
         $now = Carbon::now();
-        $deadline = $now->copy()->addHours(self::REMINDER_WINDOW_HOURS);
+        $deadline = $now->copy()->addHours($windowHours);
 
         $reminded = 0;
 

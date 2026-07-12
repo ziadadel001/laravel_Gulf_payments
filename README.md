@@ -11,21 +11,119 @@ later, deposit now / balance later, hosted checkout, recurring billing. Adding
 a gateway is one driver class plus one config block.
 
 It ships as a complete platform, not just a Stripe wrapper: a fluent builder
-API, five reference flows, an opt-in universal data model (10 modules — vault,
+API, five reference flows, an opt-in universal data model (12 modules — vault,
 customers, refunds, disputes, line items, ledger, audit, payouts, fees,
-subscriptions), business-vertical config presets, model traits for
-`$order->pay()->charge(...)` ergonomics, a frontend confirm kit, a full
-diagnostics/scaffolding CLI, and a first-class testing fake. 375+ tests back
-the whole surface.
+subscriptions, connected accounts, transfers), business-vertical config presets,
+model traits for `$order->pay()->charge(...)` ergonomics, a frontend confirm
+kit, a full diagnostics/scaffolding CLI, and a first-class testing fake. A
+comprehensive test suite backs the whole surface.
 
 **Lightweight by design: install only the gateways you need.** The Stripe SDK is
 a `suggest` dependency, pulled in on demand by `php artisan payments:install`. A
 project that never selects Stripe never drags `stripe/stripe-php` into its
 `vendor/`. Every optional schema module and business preset is opt-in too —
 with everything left at its default the package runs on 2 tables and makes
-zero extra queries. Stripe is gateway #1; the architecture is built for more.
+zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is #2,
+**MyFatoorah (Kuwait / GCC / MENA)** is #3, **Tabby (BNPL — KSA / UAE / Kuwait)** is #4,
+and **Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5 — the proof the
+config-driven architecture generalizes (see [Gateways](#gateways)).
+
+## Zero-code Stripe in 5 minutes
+
+A working Stripe integration with **no application code** — only config, `.env`
+keys, and facade calls:
+
+```bash
+composer require gulf/payments
+php artisan payments:install --gateway=stripe   # config + core migrations + webhook route
+```
+
+Set the three keys in `.env` (see [Stripe credentials](#stripe-credentials)):
+
+```env
+STRIPE_SECRET=sk_...
+STRIPE_KEY=pk_...
+STRIPE_WEBHOOK_SECRET=whsec_...
+```
+
+```bash
+php artisan migrate
+```
+
+That's it. With **only those three keys set**, server-side `pay_now` and the
+webhook confirmation route work out of the box — no preset, no modules, no
+custom PHP. Take your first payment:
+
+```php
+use Gulf\Payments\Facades\Payments;
+use Gulf\Payments\Data\Money;
+
+Payments::flow('pay_now')->charge(Money::of('12.50', 'USD'))->execute();
+```
+
+Point your Stripe webhook at `POST /payments/webhook/stripe` and copy its
+signing secret into `STRIPE_WEBHOOK_SECRET`. Everything else — every
+[flow](#the-five-flows), [option](#configuration-reference),
+[preset](#business-presets), and [schema module](#the-opt-in-universal-schema) —
+is reachable the same way: config + facade, no app code. Full detail lives in
+[Installation](#installation) and
+[Quick start](#quick-start--your-first-payment-is-stripe).
+
+### Browser checkout prerequisites (optional)
+
+The server-side path above needs nothing more. To drive a **browser** checkout
+(SCA/3DS confirm or a status-poll UI) fully code-free, publish and secure three
+opt-in pieces first:
+
+1. **Enable and gate the status endpoint.** It is disabled by default and
+   refuses to register without an auth guard; for any multi-user app add an
+   ownership gate too (auth alone lets any signed-in user read another payment's
+   `client_secret` by uuid):
+
+   ```php
+   // config/payments.php
+   'http' => ['status_endpoint' => [
+       'enabled' => true,
+       'middleware' => ['web', 'auth', 'can:view,payment'],
+   ]],
+   ```
+
+   Details: [Status endpoint & frontend confirm kit](#status-endpoint--frontend-confirm-kit).
+2. **Publish the confirm kit + the Stripe.js adapter:**
+
+   ```bash
+   php artisan vendor:publish --tag=payments-frontend
+   ```
+
+   This ships `confirm.js`, the `<x-payments::confirm>` component, and the
+   opt-in `stripe-confirm.js` adapter — which binds Stripe's
+   `confirmCardPayment` / `confirmCardSetup` to the events the gateway-agnostic
+   kit emits (set `data-stripe-key` to your `pk_...`).
+3. **Publish the checkout controller + route.** The one browser touchpoint that
+   is app code *by design* is **creating** a payment — the charge amount must
+   come from a server-authoritative record, never the browser. Publish the
+   opt-in stubs with:
+
+   ```bash
+   php artisan payments:install --gateway=stripe --stubs
+   ```
+
+   This writes `app/Http/Controllers/Payments/CheckoutController.php` and appends
+   its route to `routes/web.php` (both skipped if they already exist, so a re-run
+   never clobbers your edits). Bind the controller to your own order/invoice
+   model; the stub carries a loud money-safety note and a ready
+   `Payments::flow(...)->charge(...)->execute()` call returning the confirm-kit
+   JSON. (It also publishes the opt-in Stripe webhook controller/route — keep
+   them only if you want to own that endpoint; the package already registers
+   `POST /payments/webhook/stripe` for you.)
+
+`pay_link` (hosted checkout) `success_url` / `cancel_url` point at **your own
+app pages** — the package registers no landing routes (money-truth still flows
+via the webhook / return-URL ingress).
 
 ## Table of contents
+
+**New here?** [Zero-code Stripe in 5 minutes](#zero-code-stripe-in-5-minutes) is the fastest path.
 
 1. [Requirements](#requirements)
 2. [Installation](#installation)
@@ -46,7 +144,7 @@ zero extra queries. Stripe is gateway #1; the architecture is built for more.
 17. [Command reference](#command-reference)
 18. [Extending — adding a gateway](#extending--adding-a-gateway)
 19. [Architecture](#architecture)
-20. [What's not in v1](#whats-not-in-v1)
+20. [Deferred / not in v2](#deferred--not-in-v2)
 
 Deeper guides live under [`docs/`](docs/): one page per flow
 ([`docs/flows/`](docs/flows/)), plus
@@ -123,6 +221,7 @@ The installer writes these keys; fill them from your Stripe Dashboard:
 | `STRIPE_SECRET`         | Dashboard → Developers → API keys → **Secret key** (`sk_...`)              |
 | `STRIPE_KEY`            | Dashboard → Developers → API keys → **Publishable key** (`pk_...`)        |
 | `STRIPE_WEBHOOK_SECRET` | Dashboard → Developers → Webhooks → your endpoint → **Signing secret** (`whsec_...`) |
+| `STRIPE_CONNECT_WEBHOOK_SECRET` *(optional, Connect only)* | The signing secret of a **second**, Connect webhook endpoint pointing at `POST {prefix}/stripe/connect`. Only needed for the marketplace `/connect` event stream — the route stays unregistered until this is set. See [Connected accounts](#connected-accounts-paymentsconnect). |
 
 Optional: `STRIPE_API_VERSION` (defaults to the driver's pinned version) and
 `STRIPE_TIMEOUT` (seconds, default `30`).
@@ -319,12 +418,66 @@ setter returns `$this`. Exactly one terminal amount verb is required before
 | `via(string $gateway)`                                      | Override the flow's configured gateway.                                                  |
 | `recurEvery(string $period)`                                | ISO-8601 recurrence period (e.g. `'P1M'`, `'P1Y'`). Anchors a `payment_subscriptions` schedule row to this charge — needs the opt-in `subscriptions` module; a no-op otherwise. |
 | `withLineItems(array $items)`                                | Immutable charge-time snapshot for the opt-in `line_items` module. Each item: `amount` (a `Money`, required), plus optional `type`, `description`, `quantity`, `unit_amount` (`Money`), `tax_amount` (`Money`), `sellable` (morphed `Model`), `metadata`. Validated up front — throws before any row is persisted. |
+| `withGatewayOptions(array $options)`                         | Merge gateway-specific request fields into the outgoing PaymentIntent / Checkout payload (the facade twin of the per-flow `params.gateway_options` config — builder wins on a key conflict). See [Gateway options passthrough](#gateway-options-passthrough). |
 | `onCapture(callable)` / `onExpiry(callable)` / `onSucceeded(callable)` / `onFailed(callable)` / `onBalanceCharged(callable)` | Process-local, payment-scoped one-off listener sugar (see [Events](#events)). |
 | `execute(): PendingPayment`                                 | **Terminal.** Persists the `created` row, runs `initiate()`, returns the result.        |
 
 `PendingPayment` exposes: `requiresAction(): bool`, `action(): ?RedirectAction`,
 `redirectUrl(): ?string`, `clientSecret(): ?string`, `status(): PaymentStatus`,
 `gatewayReference(): ?string`, `payment(): PaymentRecord`, `result(): FlowResult`.
+
+### Gateway options passthrough
+
+Anything the gateway accepts that a flow does not model as a first-class knob is
+reachable **without writing a custom flow strategy** — via the reserved
+`gateway_options` passthrough. Its keys are merged **verbatim** (no translation)
+into the outgoing request payload, so it is bounded and deliberately
+gateway-specific (unportable across gateways by design). Set it two ways:
+
+**Config-only** — a `params.gateway_options` array on any flow. Keys land on the
+PaymentIntent for the `payment_intent` family, and on the Checkout Session for
+`hosted_checkout`:
+
+```php
+// config/payments.php → 'flows'
+'pay_now' => [
+    'gateway' => 'stripe',
+    'strategy' => 'payment_intent',
+    'params' => [
+        'capture' => 'automatic',
+        'confirmation' => 'automatic',
+        'sca' => 'required',
+        'gateway_options' => [
+            'statement_descriptor' => 'ACME STORE',
+            'receipt_email' => 'orders@acme.test',
+        ],
+    ],
+],
+
+'pay_link' => [
+    'gateway' => 'stripe',
+    'strategy' => 'hosted_checkout',
+    'params' => [
+        'mode' => 'payment',
+        'success_url' => '/pay/success',
+        'cancel_url' => '/pay/cancel',
+        'gateway_options' => [
+            'customer_email' => 'buyer@acme.test',
+            'allow_promotion_codes' => true,
+        ],
+    ],
+],
+```
+
+**Facade-only** — `->withGatewayOptions()` on the builder, which **wins over**
+the config value on a key conflict:
+
+```php
+Payments::flow('pay_now')
+    ->charge(Money::of('49.00', 'USD'))
+    ->withGatewayOptions(['statement_descriptor' => 'ACME STORE'])
+    ->execute();
+```
 
 ## Manager operations
 
@@ -578,7 +731,7 @@ makes zero extra queries.
 | Module | Flag / env | Table | What it adds |
 | --- | --- | --- | --- |
 | Customers | `schema.customers` / `PAYMENTS_SCHEMA_CUSTOMERS` | `payment_customers` | Gateway customer identities per owner, opportunistically upserted. |
-| Vault | `schema.vault` / `PAYMENTS_SCHEMA_VAULT` | `payment_methods` | Saved cards (type/brand/last4/exp/fingerprint columns; enrichment is v2 — see below). |
+| Vault | `schema.vault` / `PAYMENTS_SCHEMA_VAULT` | `payment_methods` | Saved cards (type/brand/last4/exp/fingerprint columns, populated by `VaultSync` across every write path since v2.0.0). |
 | Refunds | `schema.refunds` / `PAYMENTS_SCHEMA_REFUNDS` | `payment_refunds` | A per-refund row (id/amount/status/reason + v2 idempotency key, charge ref, failure reason, `canceled_at`, `fr_`/`trr_`, connected account), upserted from the API path (`Payments::refunds()`, row-first) and the webhook path. |
 | Disputes | `schema.disputes` / `PAYMENTS_SCHEMA_DISPUTES` | `payment_disputes` | Chargeback rows; drives the `RemindDisputeEvidence` sweep. |
 | Line items | `schema.line_items` / `PAYMENTS_SCHEMA_LINE_ITEMS` | `payment_line_items` | An immutable charge-time snapshot via `->withLineItems()`. |
@@ -684,7 +837,7 @@ $schedule->job(new \Gulf\Payments\Jobs\SettleDueSubscriptions)->hourly();
 | `persistence.repository`     | Swappable `PaymentRepository` implementation.                                                             |
 | `persistence.model`          | Swappable `Payment` model.                                                                                 |
 | `tenancy.resolver`           | Optional `TenantResolver` for per-request credentials. `null` = single-tenant. Env: `PAYMENTS_TENANCY_RESOLVER`. |
-| `schema.*`                   | The 10 opt-in module flags (see [The opt-in universal schema](#the-opt-in-universal-schema)).             |
+| `schema.*`                   | The 12 opt-in module flags (see [The opt-in universal schema](#the-opt-in-universal-schema)).             |
 | `logging.channel`            | Log channel for lifecycle lines (webhook received/duplicate, transition applied, sweep counts) — every context array is redacted first. Env: `PAYMENTS_LOG_CHANNEL` (default `payments`). |
 | `metrics.driver`             | Optional `Contracts\Metrics` implementation class; `null` = a no-op `NullMetrics`. Env: `PAYMENTS_METRICS_DRIVER`. |
 | `schedule.auto_register`     | `true` registers the safety-net jobs onto the app scheduler for you. Env: `PAYMENTS_SCHEDULE_AUTO`.        |
@@ -861,8 +1014,20 @@ Lifecycle: `PaymentInitiated`, `PaymentRequiresAction`, `PaymentProcessing`,
 Ingress / sync (audit-only, pre-transition): `WebhookReceived`,
 `WebhookUnmatched`.
 
-Opt-in-module events: `DisputeOpened`, `DisputeClosed`, `DisputeEvidenceDue`,
-`RefundCreated`, `PayoutReceived`, `ReconcileRepaired`.
+Opt-in-module / sub-manager events (all after-commit), grouped by surface:
+
+- **Refund outcomes:** `RefundCreated`, `RefundSucceeded`, `RefundFailed`,
+  `RefundCanceled`.
+- **Disputes:** `DisputeOpened`, `DisputeClosed`, `DisputeEvidenceDue`.
+- **Payouts:** `PayoutReceived`.
+- **Customers & vault:** `CustomerCreated`, `CustomerUpdated`, `CustomerDeleted`,
+  `PaymentMethodAttached`, `PaymentMethodDetached`, `PaymentMethodUpdated`,
+  `CardSaved` (the distinct `save_card` event — never `PaymentSucceeded`).
+- **Connect & transfers:** `ConnectedAccountCreated`, `ConnectedAccountUpdated`,
+  `ConnectedAccountReady`, `ConnectedAccountRestricted`,
+  `ConnectedAccountDeauthorized`, `TransferCreated`, `TransferReversed`,
+  `ApplicationFeeRefunded`.
+- **Reconcile:** `ReconcileRepaired`.
 
 Attach real listeners for durable side effects — and queue them for heavy work:
 
@@ -1004,6 +1169,208 @@ Need bespoke orchestration? Point a flow at your own strategy class:
 Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 ```
 
+## Gateways
+
+Five real drivers ship today; each is one driver class + one config block. Adding a
+gateway never touches the frozen `GatewayDriver` contract.
+
+| Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
+| ------- | ------- | ---------- | ------------- | ------------ | ----- |
+| **Stripe** | Global | `payment_intent`, `hosted_checkout`, `authorize_capture`, `save_card`, Connect | capture / void / refund (+ full RefundManagement, Connect money movement) | Webhook (+ SCA return) | fullest-featured reference |
+| **Paymob** | Egypt / KSA / UAE / Oman | `hosted_checkout` (Unified Intention API → Unified Checkout redirect) | capture / void / refund (full + partial) | Webhook (authoritative) **+** browser return | [`docs/gateways/paymob.md`](docs/gateways/paymob.md) |
+| **MyFatoorah** | Kuwait / KSA / UAE / Qatar / Bahrain / Oman / Jordan / Egypt | `hosted_checkout` (v2 `SendPayment` → hosted invoice redirect; KNET, mada, cards, Apple Pay) | refund (full + partial + repeated partial) | Webhook V2 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md) |
+| **Tabby** | KSA / UAE / Kuwait | `hosted_checkout` (BNPL pay-in-4 → hosted-page redirect; auth lands `RequiresCapture`) | capture (full + partial, on fulfillment) / void (close) / refund (post-close) | Webhook — static shared-secret header (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tabby.md`](docs/gateways/tabby.md) |
+| **Tamara** | KSA / UAE / Bahrain / Kuwait / Oman | `hosted_checkout` (BNPL → hosted-page redirect; `order_approved` → a **webhook-driven authorise** seam → `RequiresCapture`) | capture (full + partial) / void (cancel) / refund (post-capture) | Webhook — hand-rolled HS256 JWT (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tamara.md`](docs/gateways/tamara.md) |
+
+### Paymob (Egypt / MENA)
+
+Paymob is the package's **second** real gateway (v2.2.0) — a smallest-viable-first
+driver targeting the MENA market (cards, mobile wallets, BNPL via the hosted
+Unified Checkout). It is **additive and zero-new-dependency**: it rides the shared
+HTTP seam, so nothing is dragged into `vendor/` and the Stripe path is byte-identical.
+
+```bash
+php artisan payments:install --gateway=paymob   # writes the PAYMOB_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.paymob block, then:
+'flows' => [
+    'pay_link_paymob' => [
+        'gateway' => 'paymob',
+        'strategy' => 'hosted_checkout',
+        'params' => ['success_url' => '/pay/success', 'cancel_url' => '/pay/cancel'],
+    ],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_paymob')
+    ->charge(Money::of('40.00', 'EGP'))
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the Unified Checkout hosted page
+```
+
+Paymob's server-to-server **webhook is authoritative**; the browser return is UX
+only, and both collapse onto one dedupe slot. Refunds/capture/void ride the frozen
+primitives (`Payments::refund()` / `capture()` / `void()`). Everything Paymob does
+not do — `payment_intent` (no client-confirm intent), `authorize_capture` (Auth/Cap
+is a dashboard Integration-ID property), saved cards, connect — is disclaimed
+**loudly** via `supports()` + a boot-time `ConfigValidator` failure, never on a live
+charge. Full capability table, HMAC field orders and the reference model are in
+[`docs/gateways/paymob.md`](docs/gateways/paymob.md).
+
+### MyFatoorah (Kuwait / GCC / MENA)
+
+MyFatoorah is the package's **third** real gateway (v2.3.0) — a hosted-page-first
+aggregator for the Gulf and wider MENA market (KNET, mada, cards, Apple Pay picked on
+MyFatoorah's own page). Like Paymob it is **additive and zero-new-dependency**: it
+rides the shared HTTP seam, so the Stripe path stays byte-identical.
+
+```bash
+php artisan payments:install --gateway=myfatoorah   # writes the MYFATOORAH_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.myfatoorah block, then:
+'flows' => [
+    'pay_link_myfatoorah' => [
+        'gateway' => 'myfatoorah',
+        'strategy' => 'hosted_checkout',
+        'params' => ['mode' => 'payment'],
+    ],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_myfatoorah')
+    ->charge(Money::of('12.500', 'KWD'))   // MAJOR-unit decimals (KWD is 3-decimal)
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the MyFatoorah hosted invoice page
+```
+
+MyFatoorah's **Webhook V2 is authoritative** (`MyFatoorah-Signature`, an event-specific
+HMAC-SHA256). The browser return is **unsigned** — it carries only `?paymentId`, so the
+driver's `parseReturn()` confirms it with a **server-side `GetPaymentStatus` retrieve**
+(the `SupportsReturnConfirmation` contract sanctions exactly this), and both channels
+collapse onto one dedupe slot. The ledger is **single-axis**: the row is keyed on the
+`InvoiceId` and never re-keyed. Refunds (full / partial / repeated partial) ride the
+frozen `Payments::refund()`. Everything MyFatoorah v2 does not do — `payment_intent`
+(embedded is v3-only), `authorize_capture` (no capture/void endpoint), saved cards,
+connect/marketplace — is disclaimed **loudly** via `supports()` + a boot-time
+`ConfigValidator` failure. The country-scoped token + per-country base-URL table, the
+Webhook-V2 setup, and the HMAC field-order sandbox-verify caveat are in
+[`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md).
+
+### Tabby (BNPL — KSA / UAE / Kuwait)
+
+Tabby is the package's **fourth** real gateway (v2.4.0) — the first honest
+**manual-capture BNPL** driver. The customer is redirected to Tabby's hosted pay-in-4
+page; Tabby scores + OTP-verifies them and the payment lands **`AUTHORIZED`** — money
+is only collected when you explicitly **`capture()`** on fulfillment. Like Paymob /
+MyFatoorah it is **additive and zero-new-dependency**: it rides the shared HTTP seam,
+so the Stripe path stays byte-identical.
+
+```bash
+php artisan payments:install --gateway=tabby   # writes the TABBY_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.tabby block, then:
+'flows' => [
+    'pay_link_tabby' => [
+        'gateway' => 'tabby',
+        'strategy' => 'hosted_checkout',
+        'params' => ['mode' => 'payment'],
+    ],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_tabby')
+    ->charge(Money::of('300.00', 'SAR'))
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the Tabby hosted pay-in-4 page
+
+// later, on fulfillment:
+Payments::capture($payment);                // collect the money → Succeeded
+```
+
+The lifecycle is `hosted_checkout` → `authorized` webhook lands **`RequiresCapture`** →
+`Payments::capture()` (full or partial) → `Succeeded` → close-as-void
+(`Payments::void()`) / refund-post-close (`Payments::refund()`). Webhook verification is
+a **static shared-secret header compare — NOT an HMAC** (you choose the header name +
+value at registration; Tabby echoes them verbatim; an empty configured secret fails
+**closed**). An ineligible buyer is a **clean decline** (HTTP `200` + `status: rejected`
+→ a `Failed` row, no exception). The unsigned browser return is confirmed by a
+**server-side `GET /payments/{id}` retrieve** (the payment id recovered from your ledger
+via a baked `tabby_ref`), collapsing onto the webhook's one dedupe slot. The ledger is
+**single-axis** (`payment.id`, never re-keyed). Everything Tabby does not do —
+`payment_intent`/`authorize_capture` (no server intent/authorize primitive), saved
+cards, connect — is disclaimed **loudly** via `supports()` + a boot-time
+`ConfigValidator` failure. The static-header verification, the required-`reference_id`
+idempotency, the currency allow-list, the 3-tier zero-code strategy, and the
+sandbox-verify Open Decisions are in [`docs/gateways/tabby.md`](docs/gateways/tabby.md).
+
+### Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)
+
+Tamara is the package's **fifth and final** real gateway (v2.5.0) — and the only one that
+required an **additive shared-code change**: the **webhook-driven merchant-authorise
+seam**. The customer finishes Tamara's hosted BNPL page (**`approved`**); then the
+*merchant* must fire `POST /orders/{id}/authorise` in reaction to the **`order_approved`
+webhook** (not the browser return) or the order wedges at `approved` and **expires at
+72h**. The package delivers that as a **post-commit, config-gated, queued reactor**, after
+which the payment lands **`RequiresCapture`**. Like the other regional drivers it is
+**additive and zero-new-dependency** (the HS256 JWT verify is hand-rolled), so the Stripe
+path stays byte-identical.
+
+```bash
+php artisan payments:install --gateway=tamara   # writes the TAMARA_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.tamara block, then:
+'flows' => [
+    'pay_link_tamara' => [
+        'gateway' => 'tamara',
+        'strategy' => 'hosted_checkout',
+        'params' => ['mode' => 'payment'],
+    ],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_tamara')
+    ->charge(Money::of('300.00', 'SAR'))
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the Tamara hosted BNPL page
+
+// later, on fulfillment:
+Payments::capture($payment);                // collect the money → Succeeded
+```
+
+The lifecycle is `hosted_checkout` → `order_approved` webhook lands **`Processing`** → the
+config-gated **queued reactor** (`Listeners\AuthorizeApprovedOrder`, on the existing
+`PaymentProcessing` event, gated by the per-gateway **`auto_authorise`** flag — default
+**true**) fires `POST /orders/{id}/authorise` → `order_authorised` webhook lands
+**`RequiresCapture`** → `Payments::capture()` (cumulative) → cancel-as-void /
+post-capture refund (increment). The reactor is a **pure outbound command** — it writes
+nothing to the ledger, so the webhook stays the sole applier and `PaymentAuthorized` fires
+exactly once. Webhook verification is a **hand-rolled HS256 JWT** (the `tamaraToken`, signed
+with your Notification Token; an empty secret fails **closed**; the token is header-only, so
+preserve `Authorization` at your web server). **A queue worker is required** (the reactor is
+queued) and `ReconcilePendingPayments` is the authorise / decline / 72h-expiry backstop. The
+ledger is **single-axis** (`order_id`, never re-keyed). Everything Tamara does not do —
+`payment_intent`/`authorize_capture` (its authorise is the webhook-driven side-interface, not
+the sync primitive), saved cards, connect — is disclaimed **loudly** via `supports()` + a
+boot-time `ConfigValidator` failure. The authorise seam, the single additive state-machine
+edge, the capture-cumulative/refund-increment asymmetry, and the sandbox-verify Open
+Decisions are in [`docs/gateways/tamara.md`](docs/gateways/tamara.md).
+
 ## Architecture
 
 - **Drivers expose primitives, not business verbs.** The product thesis is
@@ -1019,7 +1386,7 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
   exponent tables.
 - **An owned `payments` ledger** with an amount ledger
   (`amount_authorized`/`captured`/`refunded`) behind a swappable
-  `PaymentRepository`, plus a `payment_webhook_events` dedupe table, and ten
+  `PaymentRepository`, plus a `payment_webhook_events` dedupe table, and twelve
   opt-in modules layered on with additive, nullable columns/tables — never a
   breaking migration.
 - **DB-unique idempotency** is the source of truth — a single-column unique index
@@ -1029,36 +1396,39 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
   generated code; `payments:config:diff` / `payments:make:*` only ever print —
   they never silently rewrite your config or providers.
 
-## What's not in v1
+## Deferred / not in v2
 
 The architecture supports these; they are intentionally deferred rather than
 half-shipped. See [`docs/known-limitations.md`](docs/known-limitations.md) for the
 full list **plus the operational caveats** of shipped features (off-module events
-consume the dedupe slot with no dispute/payout backfill yet; vaulted-card detail
-columns are identity-only; a `Processing` off-session renewal waits for a
-`Succeeded` observation before advancing the schedule).
+consume the dedupe slot with no dispute/payout backfill yet; a `Processing`
+off-session renewal waits for a `Succeeded` observation before advancing the
+schedule).
+
+> Vault card-detail enrichment and first-class Connect marketplace / split
+> payments were on this list in v1 — **both shipped in v2.0.0** (Waves 2 and
+> 4–5) and are documented above under
+> [Customers & the payment-method vault](#customers--the-payment-method-vault)
+> and [Connected accounts](#connected-accounts-paymentsconnect).
 
 - **Real PayPal / Gulf-PSP (Tap/PayTabs/Moyasar) drivers.** `docs/gateways/`
   are fit-matrix design docs proving the frozen `GatewayDriver` contract needs
-  no new primitive for either — the driver classes themselves are a v2 (or
+  no new primitive for either — the driver classes themselves are a later (or
   community) contribution.
 - **`payments:backfill-disputes` / `payments:backfill-payouts`.** The refunds
   backfill precedent (retained webhook payloads → opt-in table) generalizes
   directly; not yet built.
-- **Vault enrichment.** `payment_methods` already carries `brand`/`last4`/
-  `exp_month`/`exp_year`/`fingerprint` columns, but the opportunistic upsert
-  only populates identity (`gateway`, `gateway_reference`) today — populating
-  card details from the gateway response is v2.
-- **First-class marketplace/split payments.** `Capability::Transfer` /
-  `SupportsTransfers` is deferred until a second gateway exists to prove the
-  abstraction isn't Stripe-Connect-shaped; today `gatewayOptions` on
-  `FlowContext` is the (documented, unportable) escape hatch — see
-  [`docs/recipes/marketplace-destination-charges.md`](docs/recipes/marketplace-destination-charges.md).
-- **FX / multi-currency ledger columns.** Every amount is stored in its
-  charged currency; a presented-vs-settled FX pair is v2.
+- **A gateway-agnostic transfer abstraction across a *second* PSP.** The Stripe
+  Connect money-movement surface is first-class today; a portable cross-gateway
+  transfer contract waits until a second money-movement PSP exists to prove the
+  shape isn't Stripe-Connect-specific.
+- **FX / multi-currency settlement columns.** Every amount is stored in its
+  charged currency; a presented-vs-settled FX pair is future work.
 - **A Tier-B (double-entry) ledger.** The opt-in `ledger` module today is a
   Tier-A transaction audit trail (`payment_transactions`) alongside the
   aggregate `payments` ledger, not full double-entry bookkeeping.
+- **Vue / Livewire variants** of the frontend confirm kit — the framework-free
+  JS module + Blade component (and the opt-in Stripe.js adapter) ship today.
 
 ## License
 

@@ -60,7 +60,9 @@ final class HostedCheckoutFlow implements DescribesParams, PaymentFlow
         // session — Created is the only state from which every subsequent
         // transition is legal: → Processing (checkout.session.completed), →
         // Succeeded (payment_intent.succeeded), and → Expired
-        // (checkout.session.expired); the state machine forbids Processing → Expired.
+        // (checkout.session.expired). (Processing → Expired is ALSO legal as of
+        // v2.5.0 for Tamara's post-approval 72h-expiry path, but the pre-redirect
+        // row belongs at Created regardless.)
         $status = $action !== null
             ? PaymentStatus::Created
             : ($response->status() ?? PaymentStatus::Created);

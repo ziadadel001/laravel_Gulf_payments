@@ -109,13 +109,19 @@ final class RefundManager
         $appKey = $builder->idempotencyKeyValue() ?? (string) Str::uuid7();
         $effectiveKey = $this->gateways->effectiveIdempotencyKey($appKey, $tenantId);
 
-        // Idempotent replay: a row for this exact key that already carries its re_
-        // means the first attempt completed — do NOT call the gateway again and do
-        // NOT move the ledger a second time.
+        // MF-3 idempotent-replay guard: the row-first payment_refunds row (carrying
+        // this idempotency_key) is persisted BEFORE the gateway call, so a row for
+        // this exact key means a prior attempt already ran createRefund + moved the
+        // forward ledger. Key the short-circuit off that persisted idempotency_key —
+        // NOT off gateway_reference, which is stamped only AFTER applyForwardLedger
+        // (a crash in that createRefund→stampRow window left it null and let the
+        // retry re-run applyForwardLedger, DOUBLE-COUNTING the aggregate). Re-running
+        // the gateway would be safe (Stripe dedupes on the same key); re-running the
+        // ledger is not — so any existing row for the key short-circuits here.
         if ($effectiveKey !== null && $this->moduleOn() && $this->columnExists('idempotency_key')) {
             $existing = PaymentRefund::query()->where('idempotency_key', $effectiveKey)->first();
 
-            if ($existing !== null && $existing->gateway_reference !== null && $existing->gateway_reference !== '') {
+            if ($existing !== null) {
                 return new PendingPayment(
                     new FlowResult(type: FlowResultType::Completed, status: $record->status()),
                     $record,
@@ -291,21 +297,56 @@ final class RefundManager
             );
         }
 
-        $cumulative = $record->amountRefunded()->plus($detail->amount);
+        // MF-3: serialize the read-compute-apply of the cumulative amount_refunded
+        // under a payment-row lock so two concurrent distinct-key partial refunds
+        // cannot both read the same base and lose an update (under-count). The
+        // transitioner stays the SOLE ledger writer — this only wraps its call in a
+        // locked transaction and re-reads the authoritative amount_refunded under
+        // the lock before computing the cumulative.
+        return DB::transaction(function () use ($record, $detail): FlowResult {
+            $this->lockLedger($record);
 
-        // Target Refunded triggers the transitioner's ledger-driven resolution of
-        // partially_refunded vs refunded; gatewayReference stays null so the row's
-        // pi_ is never overwritten with the re_.
-        $result = new FlowResult(
-            type: FlowResultType::Completed,
-            status: PaymentStatus::Refunded,
-            amountRefunded: $cumulative,
-            raw: $detail->raw,
-        );
+            $cumulative = $record->amountRefunded()->plus($detail->amount);
 
-        $this->transitioner->applyResult($record, $result, isInitiation: false, cause: 'manual');
+            // Target Refunded triggers the transitioner's ledger-driven resolution of
+            // partially_refunded vs refunded; gatewayReference stays null so the row's
+            // pi_ is never overwritten with the re_.
+            $result = new FlowResult(
+                type: FlowResultType::Completed,
+                status: PaymentStatus::Refunded,
+                amountRefunded: $cumulative,
+                raw: $detail->raw,
+            );
 
-        return $result;
+            $this->transitioner->applyResult($record, $result, isInitiation: false, cause: 'manual');
+
+            return $result;
+        });
+    }
+
+    /**
+     * MF-3: take a row lock on the payment and overlay its freshly-committed ledger
+     * onto $record, so applyForwardLedger computes the cumulative amount_refunded
+     * from the authoritative value under the lock rather than a possibly-stale
+     * in-memory snapshot (closing the concurrent partial-refund lost-update window).
+     * Best-effort: a non-Eloquent PaymentRecord (custom repository) keeps the
+     * documented non-atomic behavior. A harmless no-op on SQLite; effective on
+     * MySQL/Postgres — mirrors ConnectedAccountSync/TransferSync's lockForUpdate idiom.
+     */
+    private function lockLedger(PaymentRecord $record): void
+    {
+        if (! $record instanceof Model) {
+            return;
+        }
+
+        $locked = $record->newQuery()
+            ->whereKey($record->getKey())
+            ->lockForUpdate()
+            ->first();
+
+        if ($locked instanceof Model) {
+            $record->setRawAttributes($locked->getAttributes(), sync: true);
+        }
     }
 
     /**
@@ -318,22 +359,49 @@ final class RefundManager
      */
     private function applyReversal(PaymentRecord $record, PaymentRefund $row, RefundDetail $detail): void
     {
-        $current = RefundStatus::tryFrom((string) $row->status);
-        $wasCounting = $current !== null && $current->countsAgainstCharge();
-
-        // Double-gate (enforced here, the caller): only reverse when the row was
-        // counting and its new status is not. The transitioner's applyRefundReversal
-        // then does the decrement + ledger-driven status resolution across the
-        // ratified reversal edges (the sole ledger writer stays sole).
-        if (! $wasCounting || $detail->status->countsAgainstCharge()) {
+        // Second gate: a reversal only applies when the refund's NEW (terminal)
+        // status stops counting against the charge (failed/canceled). If it still
+        // counts, there is nothing to reverse.
+        if ($detail->status->countsAgainstCharge()) {
             return;
         }
 
-        $this->transitioner->applyRefundReversal(
-            $record,
-            Money::ofMinor((int) $row->amount, $record->currency()),
-            cause: 'manual',
-        );
+        // MF-2: recompute $wasCounting from the FRESH persisted status under a row
+        // lock — NOT the stale in-memory $row captured by locate() BEFORE the
+        // cancelRefund() network call. A refund.updated(canceled)/refund.failed
+        // webhook racing that network window may have ALREADY flipped the row
+        // non-counting and decremented amount_refunded via RefundSync::syncLifecycle;
+        // re-reading the persisted status here (the same fresh-oldStatus double-gate
+        // the webhook path already uses) keeps the decrement EXACTLY once. If it is
+        // already non-counting, skip. The lock is held through applyRefundReversal
+        // (a no-op on SQLite; effective on MySQL/Postgres).
+        DB::transaction(function () use ($record, $row): void {
+            $fresh = PaymentRefund::query()
+                ->whereKey($row->getKey())
+                ->lockForUpdate()
+                ->first();
+
+            // If the row vanished mid-flight there is nothing to reverse; the
+            // captured $row is the reversal subject otherwise.
+            $subject = $fresh instanceof PaymentRefund ? $fresh : $row;
+
+            $status = RefundStatus::tryFrom((string) $subject->status);
+
+            if ($status === null || ! $status->countsAgainstCharge()) {
+                // Already non-counting — a webhook won the race and decremented
+                // already; skip so the decrement is not applied a second time.
+                return;
+            }
+
+            // The transitioner's applyRefundReversal does the decrement + ledger-
+            // driven status resolution across the ratified reversal edges (the sole
+            // ledger writer stays sole).
+            $this->transitioner->applyRefundReversal(
+                $record,
+                Money::ofMinor((int) $subject->amount, $record->currency()),
+                cause: 'manual',
+            );
+        });
     }
 
     /**

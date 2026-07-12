@@ -50,6 +50,17 @@ class PendingPaymentBuilder
     /** @var array<string, mixed> */
     private array $metadata = [];
 
+    /**
+     * v2.1 (B-1): the reserved gateway-options passthrough set by
+     * ->withGatewayOptions(). Merged (builder-wins) over the flow's
+     * config('payments.flows.<name>.params.gateway_options') into
+     * FlowContext::$gatewayOptions, which the driver already folds into the
+     * PaymentIntent / Checkout payload. Empty by default → byte-identical to v2.0.
+     *
+     * @var array<string, mixed>
+     */
+    private array $gatewayOptions = [];
+
     private ?string $returnUrl = null;
 
     private ?string $cancelUrl = null;
@@ -237,6 +248,25 @@ class PendingPaymentBuilder
     public function metadata(array $metadata): static
     {
         $this->metadata = array_merge($this->metadata, $metadata);
+
+        return $this;
+    }
+
+    /**
+     * v2.1 (B-1): the config-free escape hatch for gateway-specific request
+     * fields (e.g. receipt_email, statement_descriptor(_suffix), description,
+     * payment_method_types, Checkout customer_email / allow_promotion_codes).
+     * These merge (builder-wins) over the flow's config
+     * ('payments.flows.<name>.params.gateway_options') into
+     * FlowContext::$gatewayOptions, which the active driver folds into the
+     * gateway payload verbatim. Bounded, documented-unportable by design: keys
+     * pass through untranslated, so the shape is gateway-specific.
+     *
+     * @param  array<string, mixed>  $options
+     */
+    public function withGatewayOptions(array $options): static
+    {
+        $this->gatewayOptions = array_merge($this->gatewayOptions, $options);
 
         return $this;
     }
@@ -541,6 +571,16 @@ class PendingPaymentBuilder
     public function metadataArray(): array
     {
         return $this->metadata;
+    }
+
+    /**
+     * The gateway-options passthrough set by ->withGatewayOptions(), or [].
+     *
+     * @return array<string, mixed>
+     */
+    public function gatewayOptionsInput(): array
+    {
+        return $this->gatewayOptions;
     }
 
     public function returnUrlValue(): ?string

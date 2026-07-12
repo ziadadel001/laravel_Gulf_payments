@@ -7,9 +7,11 @@ namespace Gulf\Payments\Tests\Feature\Conformance;
 use Gulf\Payments\Contracts\GatewayDriver;
 use Gulf\Payments\Data\ConnectAccountRequest;
 use Gulf\Payments\Data\FlowContext;
+use Gulf\Payments\Data\GatewayResponse;
 use Gulf\Payments\Data\Money;
 use Gulf\Payments\Data\NormalizedEvent;
 use Gulf\Payments\Data\RefundRequest;
+use Gulf\Payments\Data\TransferRequest;
 use Gulf\Payments\Enums\AccountType;
 use Gulf\Payments\Enums\PaymentStatus;
 use Gulf\Payments\Enums\RefundReason;
@@ -67,6 +69,14 @@ final class FakeGatewayConformanceTest extends DriverConformanceTest
             'Void' => fn (GatewayDriver $driver) => $driver->void('pi_fake_probe'),
             'Refund' => fn (GatewayDriver $driver) => $driver->refund('pi_fake_probe'),
             'ConnectedAccounts' => fn (GatewayDriver $driver) => $driver->createAccount(new ConnectAccountRequest(type: AccountType::Express)),
+            // v2.1 (MF-7, D6-3 fold-in): the fake speaks the full Wave-5 money-
+            // movement surface, so both capabilities get a direct primitive probe.
+            'Transfers' => fn (GatewayDriver $driver) => $driver->createTransfer(new TransferRequest(
+                amount: Money::ofMinor(9000, 'USD'),
+                currency: 'USD',
+                destinationAccount: 'acct_fake_conformance_1',
+            )),
+            'Payouts' => fn (GatewayDriver $driver) => $driver->createPayout('acct_fake_conformance_1', Money::ofMinor(9000, 'USD')),
         ];
     }
 
@@ -188,6 +198,29 @@ final class FakeGatewayConformanceTest extends DriverConformanceTest
                 ]),
                 'headers' => [],
                 'expectedAccount' => 'acct_fake_conformance_1',
+            ],
+        ];
+    }
+
+    protected function moneyMovementWebhookFixtures(): array
+    {
+        // createTransfer() mints tr_fake_<hash>; the fake's programmed webhook
+        // parser keys on the payload's 'reference' — so a transfer event built from
+        // that tr_ round-trips back to the SAME reference (the money-movement leg of
+        // the Wave-5 side branch, self-contained like the seti_ round-trip above).
+        return [
+            [
+                'initiate' => fn (GatewayDriver $driver): GatewayResponse => $driver->createTransfer(new TransferRequest(
+                    amount: Money::ofMinor(9000, 'USD'),
+                    currency: 'USD',
+                    destinationAccount: 'acct_fake_conformance_1',
+                    transferGroup: 'grp_fake',
+                )),
+                'payload' => fn (string $ref): string => (string) json_encode([
+                    'event_id' => 'evt_tr_'.substr(md5($ref), 0, 12),
+                    'reference' => $ref,
+                    'status' => 'processing',
+                ]),
             ],
         ];
     }

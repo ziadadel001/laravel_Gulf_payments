@@ -1,0 +1,16 @@
+use App\Http\Controllers\Payments\CheckoutController;
+use Illuminate\Support\Facades\Route;
+
+/*
+ * OPT-IN checkout (payment-initiation) route published by
+ * `php artisan payments:install` (opt-in stubs).
+ *
+ * Pairs with the published CheckoutController. The {order} segment is
+ * route-model bound to YOUR order model — the charge amount is derived
+ * server-side from that record, NEVER from the request (see the controller's
+ * money-safety note). Keep it behind auth so only the order's owner can start
+ * payment, and adjust the URI / middleware / binding to taste.
+ */
+Route::post('payments/checkout/{order}', CheckoutController::class)
+    ->middleware(['web', 'auth'])
+    ->name('payments.checkout');

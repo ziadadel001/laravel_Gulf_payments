@@ -1,0 +1,14 @@
+{
+    "id": "evt_customer_0000000001",
+    "object": "event",
+    "type": "customer.created",
+    "created": 1700003000,
+    "data": {
+        "object": {
+            "id": "cus_3Customer000000001",
+            "object": "customer",
+            "email": "buyer@example.test",
+            "name": "Buyer Example"
+        }
+    }
+}

@@ -273,6 +273,36 @@ final class WebhookController
                 }
             }
 
+            // v2.2.0 (Paymob): the GENERALIZED alternate-reference fallback — the
+            // exact same re-key-on-first-confirmation mechanism as FOLLOW-UP #1
+            // above, driver-agnostic. When the canonical reference (and the
+            // Stripe-specific session fallback) both miss, try each extra
+            // correlation key the parser attached to the event
+            // ($event->alternateReferences, e.g. Paymob's [order.id,
+            // merchant_order_id]); on a hit, remember we matched by it so
+            // applyEventResult upgrades the row's gateway_reference to the event's
+            // canonical one (Paymob: order-id -> txn-id). A driver that emits []
+            // alternates (every existing driver) skips this loop entirely →
+            // byte-identical to before. This runs BEFORE the 202-no-consume gate
+            // and BEFORE any dedupe claim, so the §5.4 ordering is unperturbed: it
+            // only converts a would-be-unmatched miss into a hit.
+            if ($record === null && $event->alternateReferences !== []) {
+                foreach ($event->alternateReferences as $alternate) {
+                    if (! is_string($alternate) || $alternate === '' || $alternate === $event->gatewayReference) {
+                        continue;
+                    }
+
+                    $candidate = $this->repository->findByReference($alternate);
+
+                    if ($candidate !== null) {
+                        $record = $candidate;
+                        $matchedReference = $alternate;
+
+                        break;
+                    }
+                }
+            }
+
             // (b) webhook-before-initiate: no row yet. 202 and DO NOT consume the
             // dedupe slot, so the redelivery (or reconcile) applies it later. This
             // MUST stay before any dedupe insert to preserve the SPEC §5.4

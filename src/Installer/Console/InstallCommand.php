@@ -58,6 +58,7 @@ final class InstallCommand extends Command
         {--all : Install every registered gateway}
         {--with=* : Publish optional schema module migration(s), e.g. --with=refunds}
         {--full : Publish every optional schema module}
+        {--stubs : Publish the selected gateway(s) opt-in HTTP stubs (checkout + webhook controller/route)}
         {--preset= : Print guidance for a business-vertical config preset (ecommerce|saas|bookings|donations|invoicing|gulf)}
         {--dry-run : Show the changes without writing anything}';
 
@@ -125,6 +126,17 @@ final class InstallCommand extends Command
             foreach ($installer->postInstallNotes() as $note) {
                 // Notes are already folded into the result; nothing more to do.
                 unset($note);
+            }
+
+            // v2.1 (B-3/J5): the opt-in HTTP stubs (checkout controller + route,
+            // webhook controller + route) are published ONLY when --stubs is
+            // passed — never on a bare install. Idempotent via each stub's
+            // MergeStrategy, so a re-run never clobbers a parameterized copy.
+            if ($this->option('stubs')) {
+                $stubResult = new InstallResult;
+                $installer->publishStubs($ctx, $stubResult);
+                $this->renderResult($installer->label().' stubs', $stubResult);
+                $ok = $ok && $stubResult->ok();
             }
 
             $ok = $ok && $result->ok();

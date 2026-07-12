@@ -15,7 +15,9 @@ it('allows every edge in the locked SPEC transition table', function (): void {
     $allowed = [
         'created' => ['requires_action', 'processing', 'authorized', 'requires_capture', 'succeeded', 'failed', 'canceled', 'expired'],
         'requires_action' => ['processing', 'authorized', 'requires_capture', 'succeeded', 'failed', 'canceled', 'expired'],
-        'processing' => ['succeeded', 'authorized', 'requires_capture', 'failed', 'canceled'],
+        // v2.5.0 — 'expired' added for the Tamara post-approval 72h-expiry path
+        // (Processing == Tamara 'approved'); widening-only, inert for the other gateways.
+        'processing' => ['succeeded', 'authorized', 'requires_capture', 'failed', 'canceled', 'expired'],
         'authorized' => ['requires_capture', 'succeeded', 'canceled', 'failed'],
         'requires_capture' => ['succeeded', 'canceled', 'failed'],
         'succeeded' => ['partially_refunded', 'refunded', 'disputed'],

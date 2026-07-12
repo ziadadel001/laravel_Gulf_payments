@@ -89,6 +89,23 @@ dataset('event_types', [
     ['setup_intent.requires_action', PaymentStatus::RequiresAction],
     ['setup_intent.canceled', PaymentStatus::Canceled],
     ['setup_intent.processing', PaymentStatus::Processing],
+    // WAVE 5 (money movement): transfer.* are a SIDE BRANCH — WebhookController
+    // routes them to TransferSync, never the transitioner, so Processing here is
+    // an inert placeholder (like payout.*). A parser regression that dropped one
+    // of these would silently 200-IGNORE every transfer webhook in production
+    // while leaving the suite green — MF-7 pins the recognition.
+    ['transfer.created', PaymentStatus::Processing],
+    ['transfer.reversed', PaymentStatus::Processing],
+    ['transfer.updated', PaymentStatus::Processing],
+    // WAVE 2 (customers/vault): customer.* and payment_method.* are ALSO a side
+    // branch (CustomerSync / VaultSync) — inert Processing placeholders never
+    // applied to a payment, pinned here for the same no-silent-gap reason.
+    ['customer.created', PaymentStatus::Processing],
+    ['customer.updated', PaymentStatus::Processing],
+    ['customer.deleted', PaymentStatus::Processing],
+    ['payment_method.attached', PaymentStatus::Processing],
+    ['payment_method.detached', PaymentStatus::Processing],
+    ['payment_method.automatically_updated', PaymentStatus::Processing],
 ]);
 
 it('maps every documented webhook event type', function (string $type, PaymentStatus $expected) {

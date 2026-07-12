@@ -155,3 +155,76 @@ it('dispatches the PaymentSucceeded domain event after execute', function (): vo
 it('resolves the same PaymentManager behind the facade', function (): void {
     expect($this->app->make(PaymentManager::class))->toBeInstanceOf(PaymentManager::class);
 });
+
+// --- v2.1 (B-1): gateway_options passthrough ------------------------------
+
+it('defaults gatewayOptions to an empty array (byte-identical to v2.0)', function (): void {
+    Payments::flow('pay_now')
+        ->charge(Money::of('4.00', 'USD'))
+        ->idempotencyKey('go-default')
+        ->execute();
+
+    expect(EchoFlow::$lastContext->gatewayOptions)->toBe([]);
+});
+
+it('threads config gateway_options into FlowContext.gatewayOptions', function (): void {
+    config()->set('payments.flows.pay_now.params.gateway_options', [
+        'statement_descriptor' => 'ACME STORE',
+        'receipt_email' => 'buyer@example.com',
+    ]);
+
+    Payments::flow('pay_now')
+        ->charge(Money::of('4.00', 'USD'))
+        ->idempotencyKey('go-config')
+        ->execute();
+
+    expect(EchoFlow::$lastContext->gatewayOptions)->toBe([
+        'statement_descriptor' => 'ACME STORE',
+        'receipt_email' => 'buyer@example.com',
+    ]);
+});
+
+it('threads builder withGatewayOptions() into FlowContext.gatewayOptions', function (): void {
+    Payments::flow('pay_now')
+        ->charge(Money::of('4.00', 'USD'))
+        ->idempotencyKey('go-builder')
+        ->withGatewayOptions(['receipt_email' => 'buyer@example.com'])
+        ->execute();
+
+    expect(EchoFlow::$lastContext->gatewayOptions)->toBe([
+        'receipt_email' => 'buyer@example.com',
+    ]);
+});
+
+it('lets the builder win over config gateway_options on a key conflict', function (): void {
+    config()->set('payments.flows.pay_now.params.gateway_options', [
+        'statement_descriptor' => 'CONFIG DESC',
+        'receipt_email' => 'config@example.com',
+    ]);
+
+    Payments::flow('pay_now')
+        ->charge(Money::of('4.00', 'USD'))
+        ->idempotencyKey('go-conflict')
+        ->withGatewayOptions(['statement_descriptor' => 'BUILDER DESC'])
+        ->execute();
+
+    // Builder wins on the shared key; the config-only key survives.
+    expect(EchoFlow::$lastContext->gatewayOptions)->toBe([
+        'statement_descriptor' => 'BUILDER DESC',
+        'receipt_email' => 'config@example.com',
+    ]);
+});
+
+it('merges repeated withGatewayOptions() calls (later wins)', function (): void {
+    Payments::flow('pay_now')
+        ->charge(Money::of('4.00', 'USD'))
+        ->idempotencyKey('go-repeat')
+        ->withGatewayOptions(['receipt_email' => 'first@example.com', 'description' => 'keep'])
+        ->withGatewayOptions(['receipt_email' => 'second@example.com'])
+        ->execute();
+
+    expect(EchoFlow::$lastContext->gatewayOptions)->toBe([
+        'receipt_email' => 'second@example.com',
+        'description' => 'keep',
+    ]);
+});
