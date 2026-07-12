@@ -1,0 +1,20 @@
+use App\Http\Controllers\Payments\MyFatoorahReturnController;
+use Illuminate\Support\Facades\Route;
+
+/*
+ * OPT-IN MyFatoorah RETURN (browser redirect) route published by
+ * `php artisan payments:install --gateway=myfatoorah --stubs`.
+ *
+ * gulf/payments can answer the return itself at
+ * GET /payments/webhook/myfatoorah/return (enable
+ * config('payments.webhooks.return_url_enabled')). Keep this fragment only if you
+ * published the opt-in MyFatoorahReturnController to render your own success /
+ * pending page. Point the MyFatoorah CallBackUrl AND ErrorUrl at this URI.
+ *
+ * Note: MyFatoorah's POST webhook (/payments/webhook/myfatoorah) stays
+ * authoritative for payment status — this GET route is UX only, and its integrity
+ * signal is a server-side retrieve (the redirect itself is unsigned).
+ */
+Route::get('payments/return/myfatoorah', MyFatoorahReturnController::class)
+    ->middleware('web')
+    ->name('payments.return.myfatoorah');

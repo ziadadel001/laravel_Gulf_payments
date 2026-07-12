@@ -51,6 +51,8 @@ final class PaymobWebhookParser
 
     private readonly PaymobHmac $hmac;
 
+    private readonly string $hmacSecret;
+
     private readonly EventDedup $dedup;
 
     /**
@@ -65,8 +67,27 @@ final class PaymobWebhookParser
         private readonly PaymobStatusMapper $status,
         ?EventDedup $dedup = null,
     ) {
-        $this->hmac = new PaymobHmac($config->hmacSecret);
+        $this->hmacSecret = $config->hmacSecret;
+        $this->hmac = new PaymobHmac($this->hmacSecret);
         $this->dedup = $dedup ?? new EventDedup;
+    }
+
+    /**
+     * Fail CLOSED on a misconfigured install: HMAC-SHA512 with an EMPTY secret is
+     * computable by anyone (hash_hmac needs no secret when the key is ''), so a
+     * callback endpoint with no `hmac_secret` set — on EITHER the webhook or the
+     * browser-return channel, both of which verify against this secret — would
+     * accept attacker-forged transaction callbacks. Reject before touching the
+     * body, matching StripeWebhookParser's no_webhook_secret_configured and the
+     * MyFatoorah missing_webhook_secret precedent.
+     *
+     * @throws WebhookSignatureException
+     */
+    private function requireHmacSecret(): void
+    {
+        if ($this->hmacSecret === '') {
+            throw WebhookSignatureException::for('paymob', 'missing_hmac_secret');
+        }
     }
 
     /**
@@ -78,6 +99,8 @@ final class PaymobWebhookParser
      */
     public function fromWebhook(string $payload, array $headers): NormalizedEvent
     {
+        $this->requireHmacSecret();
+
         /** @var mixed $decoded */
         $decoded = json_decode($payload, true);
         if (! is_array($decoded)) {
@@ -110,6 +133,8 @@ final class PaymobWebhookParser
      */
     public function fromReturn(array $query, array $headers): NormalizedEvent
     {
+        $this->requireHmacSecret();
+
         $received = $this->receivedHmac($query['hmac'] ?? null);
 
         if (! $this->hmac->verifyReturn($query, $received)) {
@@ -129,10 +154,28 @@ final class PaymobWebhookParser
     {
         $txnId = $this->scalar($fields['id'] ?? null);
         $parent = $this->scalar($fields['parent_transaction'] ?? null);
+        $hasParent = $this->bool($fields['has_parent_transaction'] ?? null);
+
+        // Layer 1 of the child-callback hardening (DESIGN §10c), pure + always-on
+        // (both channels). parent_transaction is NOT HMAC-covered, so on a SIGNED
+        // child event (has_parent_transaction true) an empty pointer would silently
+        // fall back to the child's own id and can only ever mis-key the row — and a
+        // missing SIGNED order_id removes the corroboration anchor Layer 2 needs.
+        // Both are hard rejects here (ingress 400, state untouched) rather than a
+        // silent mis-key.
+        if ($hasParent) {
+            if ($parent === '') {
+                throw WebhookSignatureException::for('paymob', 'child_missing_parent');
+            }
+
+            if ($this->scalar($fields['order_id'] ?? null) === '') {
+                throw WebhookSignatureException::for('paymob', 'child_missing_order');
+            }
+        }
 
         // A refund/void/capture CHILD event carries the ORIGINAL txn id in
         // parent_transaction — normalize to it so follow-ups key the payment row.
-        $canonical = ($this->bool($fields['has_parent_transaction'] ?? null) && $parent !== '')
+        $canonical = ($hasParent && $parent !== '')
             ? $parent
             : $txnId;
 

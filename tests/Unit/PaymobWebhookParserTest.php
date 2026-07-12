@@ -116,6 +116,20 @@ function paymobReturnQuery(array $obj, string $secret = PAYMOB_PARSER_SECRET): a
     return $query;
 }
 
+it('rejects BOTH channels when no hmac_secret is configured (fail-closed)', function (): void {
+    // An empty hmac_secret makes HMAC-SHA512 forgeable by anyone, so the parser must
+    // reject every delivery on the webhook AND the browser-return channel rather than
+    // "verify" against '' — matching Stripe's no_webhook_secret_configured precedent.
+    // Even a delivery validly signed under a real secret is refused here.
+    $parser = makePaymobParser('');
+    $obj = paymobObj();
+
+    expect(fn () => $parser->fromWebhook(paymobWebhookPayload($obj), []))
+        ->toThrow(WebhookSignatureException::class);
+    expect(fn () => $parser->fromReturn(paymobReturnQuery($obj), []))
+        ->toThrow(WebhookSignatureException::class);
+});
+
 it('normalizes a successful webhook: canonical txn id, alternates, covered captured amount', function (): void {
     $obj = paymobObj(['order' => ['id' => 217503754, 'merchant_order_id' => 'ORD-2026-1']]);
 
@@ -163,6 +177,50 @@ it('normalizes a refund CHILD event to the PARENT transaction id', function (): 
     expect($event->gatewayReference)->toBe('192036465') // parent, not the child id
         ->and($event->status)->toBe(PaymentStatus::Refunded)
         ->and($event->amountRefunded?->minorUnits())->toBe(30000);
+});
+
+it('rejects a signed CHILD webhook whose parent_transaction is empty (Layer 1)', function (): void {
+    // has_parent_transaction is HMAC-covered (asserts a parent), but
+    // parent_transaction is NOT — an empty pointer would silently fall back to the
+    // child's own id and mis-key the row. Layer 1 hard-rejects it.
+    $obj = paymobObj([
+        'has_parent_transaction' => true,
+        'parent_transaction' => null,
+        'is_refunded' => true,
+    ]);
+
+    makePaymobParser()->fromWebhook(paymobWebhookPayload($obj), []);
+})->throws(WebhookSignatureException::class);
+
+it('rejects a signed CHILD webhook whose order id is empty (Layer 1)', function (): void {
+    // The SIGNED order.id is the required corroboration anchor for a child event;
+    // its absence is a hard reject.
+    $obj = paymobObj([
+        'has_parent_transaction' => true,
+        'parent_transaction' => 192036465,
+        'order' => ['id' => null, 'merchant_order_id' => null],
+        'is_refunded' => true,
+    ]);
+
+    makePaymobParser()->fromWebhook(paymobWebhookPayload($obj), []);
+})->throws(WebhookSignatureException::class);
+
+it('accepts a well-formed signed CHILD webhook (parent + order both present)', function (): void {
+    // The positive twin of the Layer-1 rejects: parent + order present → the child
+    // normalizes to the parent reference (Layer 2's cross-check lives on the gateway).
+    $obj = paymobObj([
+        'id' => 800000001,
+        'has_parent_transaction' => true,
+        'parent_transaction' => 192036465,
+        'order' => ['id' => 217503754, 'merchant_order_id' => null],
+        'is_refunded' => true,
+        'refunded_amount_cents' => 30000,
+    ]);
+
+    $event = makePaymobParser()->fromWebhook(paymobWebhookPayload($obj), []);
+
+    expect($event->gatewayReference)->toBe('192036465')
+        ->and($event->status)->toBe(PaymentStatus::Refunded);
 });
 
 it('drops an uncovered refunded amount that exceeds the covered amount (bounds-check)', function (): void {

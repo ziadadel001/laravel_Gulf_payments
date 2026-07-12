@@ -26,6 +26,8 @@ use Gulf\Payments\Flows\HostedCheckoutFlow;
 use Gulf\Payments\Flows\PaymentIntentFlow;
 use Gulf\Payments\Flows\RecurringFlow;
 use Gulf\Payments\Flows\SaveCardFlow;
+use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahInstaller;
+use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahServiceProvider;
 use Gulf\Payments\Gateways\Paymob\PaymobInstaller;
 use Gulf\Payments\Gateways\Paymob\PaymobServiceProvider;
 use Gulf\Payments\Gateways\Stripe\StripeInstaller;
@@ -272,6 +274,14 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.paymob') !== null) {
             $this->app->register(PaymobServiceProvider::class);
         }
+
+        // v2.3.0 (MyFatoorah): the standalone MyFatoorah provider (its own config VO
+        // + parser/mapper/driver bindings), registered ONLY when the additive
+        // myfatoorah gateway block is present — mirroring the Stripe/Paymob guards
+        // exactly, so a Stripe-only (or Stripe+Paymob) install is byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.myfatoorah') !== null) {
+            $this->app->register(MyFatoorahServiceProvider::class);
+        }
     }
 
     /**
@@ -292,6 +302,12 @@ class PaymentsServiceProvider extends ServiceProvider
             // gateway block is uncommented (the installer is what writes the env
             // keys + prints the setup notes; it has no runtime driver dependency).
             $registry->register($app->make(PaymobInstaller::class));
+
+            // v2.3.0 (MyFatoorah): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=myfatoorah` writes the MYFATOORAH_* env
+            // keys + prints the portal/webhook/base-URL setup notes before the
+            // commented gateway block is uncommented (no runtime driver dependency).
+            $registry->register($app->make(MyFatoorahInstaller::class));
 
             return $registry;
         });

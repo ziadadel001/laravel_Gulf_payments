@@ -5,6 +5,94 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] — 2026-07-12
+
+**MyFatoorah (Kuwait / GCC / MENA aggregator) — the package's THIRD real gateway**, and
+the first realization of the hosted-page-first PSP family. Additive and
+**zero-new-dependency**: the frozen `GatewayDriver` contract stays **byte-identical**,
+every existing driver (Stripe, Paymob, Fake) behaves identically, and no composer
+package is added (the driver rides `Concerns\SendsHttpRequests`). Posture:
+smallest-viable-solid driver — `hosted_checkout` + `refund` (full / partial / repeated
+partial) + Webhook V2 + a retrieve-confirmed browser return. Every disclaim is loud
+(`supports()` honesty + a boot-time `ConfigValidator` failure), never silent.
+
+### Added — MyFatoorah driver
+
+- **`MyFatoorahGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`)
+  built against MyFatoorah's **v2 API** (single Bearer token, no token lifecycle).
+  `createCheckoutSession` → `POST /v2/SendPayment` → a hosted-invoice redirect
+  (`ActionType::Redirect` to `Data.InvoiceURL`); `refund` (full + partial + repeated
+  partial) → `POST /v2/MakeRefund` by `InvoiceId`; `retrieve` → `POST /v2/GetPaymentStatus`.
+  A 2xx envelope with `IsSuccess !== true` is routed through the error mapper exactly
+  like a non-2xx (the v2 `{IsSuccess, Message, ValidationErrors, Data}` discipline).
+- **Event-specific HMAC-SHA256 (base64) Webhook V2 verification** (`MyFatoorahHmac`) —
+  each event type signs its OWN ordered `Key=Value,…` field list (`PAYMENT_FIELDS` /
+  `REFUND_FIELDS`), `hash_equals` compared; a bad/absent `MyFatoorah-Signature` →
+  `WebhookSignatureException` (→ 400). The two payment-event field lists the docs
+  publish conflict (**Open Decision 1**): the field order is isolated to a single const,
+  locked by a worked-example unit test, and carries a loud "verify against your sandbox
+  before production" note in the parser + docs + installer.
+- **RETRIEVE-based browser return** — the `CallBackUrl`/`ErrorUrl` redirect is UNSIGNED
+  (`?paymentId` only), so `parseReturn()` confirms it with a server-side `GetPaymentStatus`
+  (the `SupportsReturnConfirmation` contract's sanctioned "server-side retrieve" integrity
+  signal). The return and the webhook for the same transition synthesize the **identical**
+  `EventDedup` id (a fixed sentinel replaces the timestamp axis MyFatoorah does not share
+  between the two channels) → one dedupe slot, applied at most once.
+- **Single-axis reference model** — the ledger row is keyed on the `InvoiceId` and NEVER
+  re-keyed (`alternateReferences` is always `[]`), so the ingress stays byte-identical.
+- **Two status vocabularies** (`MyFatoorahStatusMapper`) — the webhook vocab
+  (`PAID`/`PENDING`, `SUCCESS`/`FAILED`/`CANCELED`) and the REST inquiry vocab
+  (`Paid`/`Pending`/`Expired`/`Canceled`, `Succss|Success`/`Failed`/`InProgress`) each
+  get their own table; both fail LOUD (`UnmappedGatewayStatus`) on the unrecognized. A
+  webhook `AUTHORIZE` throws (the driver disclaims holds).
+- **Config, provider, installer, docs** — a shipped-commented `gateways.myfatoorah` block;
+  `MyFatoorahConfig` (country-scoped token + per-country `base_url`, sandbox default);
+  a config-gated `MyFatoorahServiceProvider` auto-registered by
+  `PaymentsServiceProvider::registerGatewayProviders()`; `MyFatoorahInstaller`
+  (`payments:install --gateway=myfatoorah`, zero composer requires, opt-in return-controller
+  stub); and [`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md).
+
+### Added — shared v2.3 pre-work (additive, reused by later major-unit gateways)
+
+- **`Data\Money::amount()`** + **`Concerns\ConvertsMoney::toMajorUnits()` /
+  `majorMoneyPayload()`** — the exact-scale decimal MAJOR-unit STRING (`"12.500"` KWD,
+  `"100.00"` USD, `"500"` JPY) a major-unit aggregator wants on the wire. Never a PHP
+  float (no binary-float money); brick/money stays the ISO-4217 precision source of truth.
+
+### Changed
+
+- **Paymob child-callback corroboration (hardening #3)** — a genuinely-signed
+  refund/void/capture child callback carries an UNSIGNED `parent_transaction`; a tampered
+  one could re-point the canonical reference at an unrelated payment row. Now
+  `PaymobWebhookParser` hard-rejects a child event with an empty parent or empty signed
+  `order_id` (Layer 1, always on), and `PaymobGateway` corroborates the pointer against
+  Paymob's own authoritative transaction record fetched by the signed child id (Layer 2)
+  on **both** the webhook (`parseWebhook()`) **and** the browser return (`parseReturn()`),
+  so a signed child callback replayed as a return cannot bypass it (Layer 2 is skipped with
+  a loud warning when `PAYMOB_API_KEY` is unset, per the api-key-optional contract).
+  Confined to the Paymob driver — zero shared-ingress touch.
+- **Provider docblock correction** — `StripeServiceProvider` / `PaymobServiceProvider`
+  now state accurately that they are **auto-registered** by
+  `PaymentsServiceProvider::registerGatewayProviders()` (config-gated), not manually wired.
+
+### Fixed / Security (pre-tag certification hardening)
+
+- **MyFatoorah refund-ledger corruption on repeated partials** — the `REFUND_STATUS_CHANGED`
+  (Code 2) webhook carries a **per-refund** `Amount.ValueInBaseCurrency`, but the ledger slot
+  is **absolute/cumulative** (built for Stripe's cumulative `charge.refunded`). A 2nd+ signed
+  partial-refund webhook would therefore overwrite the accumulated `amount_refunded` with a
+  single refund's value (e.g. `8.000` → `4.000` KWD) and demote `Refunded` → `PartiallyRefunded`.
+  The parser now emits **no** `amountRefunded` on a refund event — it is a status confirmation
+  only; the `MakeRefund` API path owns the authoritative cumulative and `retrieve()`/reconcile
+  backstops portal-initiated refunds. Covered by a flow-level regression test.
+- **Fail-closed on a missing webhook secret (MyFatoorah + Paymob)** — an empty
+  `MYFATOORAH_WEBHOOK_SECRET` / Paymob `hmac_secret` makes HMAC forgeable by anyone
+  (`hash_hmac` with an empty key needs no secret). `MyFatoorahWebhookParser::fromWebhook()`
+  and `PaymobWebhookParser::fromWebhook()`/`fromReturn()` now reject every delivery with
+  `missing_webhook_secret` / `missing_hmac_secret` → 400 before touching the body — matching
+  the long-standing Stripe `no_webhook_secret_configured` precedent. (MyFatoorah's
+  retrieve-based return needs no secret and is unaffected.)
+
 ## [2.2.0] — 2026-07-12
 
 **Paymob (Egypt / MENA) — the package's SECOND real gateway.** The proof the

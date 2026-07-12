@@ -13,10 +13,12 @@ use Gulf\Payments\Data\RedirectAction;
 use Gulf\Payments\Enums\ActionType;
 use Gulf\Payments\Enums\Capability;
 use Gulf\Payments\Enums\PaymentStatus;
+use Gulf\Payments\Exceptions\WebhookSignatureException;
 use Gulf\Payments\Gateways\AbstractGateway;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\URL;
 
 /**
@@ -241,7 +243,75 @@ final class PaymobGateway extends AbstractGateway implements SupportsReturnConfi
      */
     public function parseWebhook(string $payload, array $headers): NormalizedEvent
     {
-        return $this->parser->fromWebhook($payload, $headers);
+        $event = $this->parser->fromWebhook($payload, $headers);
+
+        // Layer 2 of the child-callback hardening (DESIGN §10c): corroborate the
+        // UNSIGNED parent_transaction on a child (refund/void/capture) callback
+        // against Paymob's own record. No-op for a normal payment webhook.
+        $this->corroborateChildParent($event);
+
+        return $event;
+    }
+
+    /**
+     * Corroborate a CHILD callback's UNSIGNED parent_transaction pointer against
+     * Paymob's authoritative transaction record (DESIGN §10c, Layer 2). Because
+     * parent_transaction is NOT among the HMAC-covered fields, a genuinely-signed
+     * child callback could re-point the canonical reference at an UNRELATED payment
+     * row (e.g. mark payment B Refunded using payment A's signed refund callback).
+     * Layer 1 (the parser) has already rejected an empty parent / empty signed
+     * order_id; here the pointer is verified by fetching the record for the SIGNED
+     * child txn id (obj.id) and asserting BOTH the authoritative parent_transaction
+     * and the authoritative order.id match the callback's (the latter cross-checked
+     * against the callback's SIGNED order_id). A mismatch is a rejection
+     * (WebhookSignatureException → ingress 400, state untouched); a transport/5xx
+     * failure propagates as GatewayUnavailableException (Paymob redelivers).
+     *
+     * When PAYMOB_API_KEY is unset the legacy inquiry credential does not exist, so
+     * the cross-check is SKIPPED with a loud warning — rejecting would break refund
+     * webhooks for every merchant honoring the ratified "api_key optional" contract
+     * (DESIGN Open Decision 7). Layer 1 still applies; the residual trust is
+     * documented in docs/gateways/paymob.md and surfaced by payments:doctor. Child
+     * events are rare, so the one extra inquiry is not a hot-path cost.
+     */
+    private function corroborateChildParent(NormalizedEvent $event): void
+    {
+        if (! $this->flag($event->raw['has_parent_transaction'] ?? null)) {
+            return; // a normal payment webhook — nothing to corroborate
+        }
+
+        $childId = $this->scalar($event->raw['id'] ?? null);
+        $claimedParent = $this->scalar($event->raw['parent_transaction'] ?? null);
+        $signedOrderId = $this->scalar($event->raw['order_id'] ?? null);
+
+        if ($this->config->apiKey === null || $this->config->apiKey === '') {
+            Log::warning('payments.webhook.paymob_child_parent_unverified', [
+                'gateway' => 'paymob',
+                'child_transaction' => $childId,
+                'claimed_parent' => $claimedParent,
+            ]);
+
+            return;
+        }
+
+        $authoritative = $this->body($this->bearerGet('/api/acceptance/transactions/'.rawurlencode($childId)));
+
+        $actualParent = $this->scalar($authoritative['parent_transaction'] ?? null);
+        $order = is_array($authoritative['order'] ?? null) ? $authoritative['order'] : [];
+        $actualOrderId = $this->scalar($order['id'] ?? null);
+
+        if ($actualParent !== $claimedParent || $actualOrderId !== $signedOrderId) {
+            Log::warning('payments.webhook.paymob_child_parent_mismatch', [
+                'gateway' => 'paymob',
+                'child_transaction' => $childId,
+                'claimed_parent' => $claimedParent,
+                'authoritative_parent' => $actualParent,
+                'signed_order_id' => $signedOrderId,
+                'authoritative_order_id' => $actualOrderId,
+            ]);
+
+            throw WebhookSignatureException::for('paymob', 'child_parent_mismatch');
+        }
     }
 
     /**
@@ -256,7 +326,17 @@ final class PaymobGateway extends AbstractGateway implements SupportsReturnConfi
      */
     public function parseReturn(array $query, array $headers): NormalizedEvent
     {
-        return $this->parser->fromReturn($query, $headers);
+        $event = $this->parser->fromReturn($query, $headers);
+
+        // Layer 2 of the child-callback hardening (DESIGN §10c), symmetric with
+        // parseWebhook(): the return channel commits state through the SAME
+        // transitioner (WebhookController::return -> ingest), so a genuinely-signed
+        // child (refund/void/capture) callback REPLAYED as a browser return must be
+        // corroborated too — otherwise its UNSIGNED parent_transaction could steer
+        // the transition onto an unrelated row. No-op for a normal payment return.
+        $this->corroborateChildParent($event);
+
+        return $event;
     }
 
     /**

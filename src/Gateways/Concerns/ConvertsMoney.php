@@ -51,4 +51,31 @@ trait ConvertsMoney
             'currency' => $this->currencyCode($money, $lowercaseCurrency),
         ];
     }
+
+    /**
+     * The decimal MAJOR-unit string a major-unit gateway expects ("12.500" KWD,
+     * "100.00" USD, "500" JPY). A regional aggregator (MyFatoorah, Tabby, ...)
+     * that quotes amounts in whole currency units — never fils/cents — takes this
+     * instead of toMinorUnits(). Always the exact-scale STRING (no binary float).
+     */
+    protected function toMajorUnits(Money $money): string
+    {
+        return $money->amount();
+    }
+
+    /**
+     * The {amount, currency} pair for a major-unit gateway. The amount is the
+     * exact-scale decimal STRING (never a float — no binary-float money); the
+     * currency is cased as the gateway demands. The major-unit twin of
+     * moneyPayload().
+     *
+     * @return array{amount: string, currency: string}
+     */
+    protected function majorMoneyPayload(Money $money, bool $lowercaseCurrency = false): array
+    {
+        return [
+            'amount' => $this->toMajorUnits($money),
+            'currency' => $this->currencyCode($money, $lowercaseCurrency),
+        ];
+    }
 }

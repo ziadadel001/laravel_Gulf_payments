@@ -46,6 +46,21 @@ final readonly class Money implements \JsonSerializable, \Stringable
         return $this->money->getMinorAmount()->toInt();
     }
 
+    /**
+     * The exact-scale decimal MAJOR-unit amount, as a string, at the currency's
+     * ISO-4217 precision: "12.500" (KWD), "100.00" (USD), "500" (JPY). This is
+     * the value a major-unit gateway (MyFatoorah, Tabby, ...) wants on the wire,
+     * and it is deliberately a STRING — never a PHP float — so a binary-float
+     * rounding error can never touch a customer's money. brick/money's BigDecimal
+     * is the source of truth for the scale; the underlying Brick type stays
+     * unleaked (this is the amount half of what __toString() already exposes,
+     * minus the currency suffix).
+     */
+    public function amount(): string
+    {
+        return (string) $this->money->getAmount();
+    }
+
     public function currency(): string
     {
         return $this->money->getCurrency()->getCurrencyCode();

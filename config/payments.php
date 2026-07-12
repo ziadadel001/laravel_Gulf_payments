@@ -381,6 +381,23 @@ return [
         //     'timeout' => env('PAYMOB_TIMEOUT', 30),
         // ],
 
+        // MyFatoorah (Kuwait / GCC / MENA aggregator — KNET, mada, cards, Apple Pay)
+        // — the package's 3rd driver (hosted checkout + refunds + webhook/return
+        // confirmation). Shipped COMMENTED like the paymob stub: an opt-in template
+        // the installer (`payments:install --gateway=myfatoorah`) activates. Uncomment
+        // + fill the env keys to enable. The API token is COUNTRY-SCOPED and the
+        // base_url must match its country. Sandbox is a DIFFERENT HOST (apitest) — so
+        // test vs live is the token AND the URL (there is deliberately no test_mode flag).
+        // 'myfatoorah' => [
+        //     'driver' => \Gulf\Payments\Gateways\MyFatoorah\MyFatoorahGateway::class,
+        //     'api_token' => env('MYFATOORAH_API_TOKEN'),           // Bearer; portal → Integration Settings → API Key
+        //     'webhook_secret' => env('MYFATOORAH_WEBHOOK_SECRET'), // portal → Webhook Settings (V2; mandatory)
+        //     'base_url' => env('MYFATOORAH_BASE_URL', 'https://apitest.myfatoorah.com'),
+        //     // Live hosts: KWT/BHR/JOR/OMN https://api.myfatoorah.com | UAE https://api-ae.myfatoorah.com
+        //     // KSA https://api-sa.myfatoorah.com | QAT https://api-qa.myfatoorah.com | EGY https://api-eg.myfatoorah.com
+        //     'timeout' => env('MYFATOORAH_TIMEOUT', 30),
+        // ],
+
     ],
 
     /*

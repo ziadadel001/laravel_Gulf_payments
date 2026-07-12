@@ -9,10 +9,12 @@ use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Support\ServiceProvider;
 
 /**
- * A STANDALONE provider for the Paymob driver. It is NOT registered by the main
- * PaymentsServiceProvider — the integrator wires it in (guarded so it only loads
- * when config('payments.gateways.paymob') is present). Mirrors
- * StripeServiceProvider exactly.
+ * A STANDALONE provider for the Paymob driver, auto-registered by the main
+ * PaymentsServiceProvider::registerGatewayProviders() ONLY when the
+ * config('payments.gateways.paymob') block is present (config-gated) — an
+ * integrator never wires it manually, and an install without the block never
+ * loads it. Standalone registration remains possible but is not required.
+ * Mirrors StripeServiceProvider exactly.
  *
  * Every binding reads config() at RESOLVE time, so a tenancy package can override
  * credentials per-request before the driver is built. There is NO SDK client to

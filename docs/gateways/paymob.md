@@ -274,8 +274,36 @@ HMAC-signed booleans (`is_refunded` / `is_voided` / `is_capture` / `success`), n
 from an unsigned field; `retrieve()` / reconcile is the authoritative source of record
 and repairs surfaced amounts and attribution; and `payments:doctor` surfaces drift.
 
-**Planned hardening (v2.3).** Child-event row resolution will additionally cross-check
-the SIGNED `order.id` when resolving the parent ledger row, closing residual #3.
+**Hardening #3 — now live (v2.3.0).** Residual #3 (cross-row transition steering via the
+unsigned `parent_transaction`) is closed by a two-layer corroboration confined to the
+Paymob driver — zero shared-ingress/schema touch:
+
+- **Layer 1 — `PaymobWebhookParser` (pure, always on).** When the SIGNED
+  `has_parent_transaction` is true, an empty/absent `parent_transaction` →
+  `WebhookSignatureException('child_missing_parent')` and an empty/absent SIGNED
+  `order_id` → `WebhookSignatureException('child_missing_order')` (both → ingress 400,
+  state untouched). A missing pointer can no longer silently fall back to the child's own
+  id and mis-key the row, and the signed corroboration anchor is now mandatory on every
+  child event.
+- **Layer 2 — `PaymobGateway::parseWebhook()` AND `parseReturn()` (child events only).**
+  The corroboration runs on **both** ingress channels — the server-to-server webhook and
+  the browser return — so a signed child callback replayed as a return cannot bypass it.
+  The UNSIGNED `parent_transaction` is corroborated against Paymob's **own authoritative
+  transaction record**, fetched by the SIGNED child txn id (`id`): both the authoritative
+  `parent_transaction` AND the authoritative `order.id` must match the callback's
+  (`order.id` cross-checked against the SIGNED `order_id`). A mismatch is a rejection
+  (`WebhookSignatureException` → 400, logged `payments.webhook.paymob_child_parent_mismatch`);
+  a transport/5xx failure propagates as `GatewayUnavailableException` (Paymob redelivers).
+
+**Residual trust when `PAYMOB_API_KEY` is unset.** Layer 2 needs the legacy inquiry
+credential. Per the ratified *api-key-optional* contract, when `PAYMOB_API_KEY` is
+unconfigured the cross-check is **SKIPPED** with a loud
+`payments.webhook.paymob_child_parent_unverified` warning (rejecting would break refund
+webhooks for every merchant honoring that contract) — Layer 1 still applies. So Paymob
+refund/void/capture webhooks are **fully corroborated only when `PAYMOB_API_KEY` is set**;
+without it the child-event parent pointer rests on Layer 1 + reconcile, and
+`payments:doctor` surfaces the residual. Child events are rare, so the one extra inquiry
+per child callback is not a hot-path cost.
 
 ---
 
@@ -324,4 +352,7 @@ No separate sandbox base URL — mode is the **keys** you use. Paymob test cards
 Mobile wallet test number `01010101010`, MPIN `123456`, OTP `123456`.
 
 `payments:doctor` warns when a paymob gateway has an empty `hmac_secret` (callbacks
-unverifiable) or empty `api_key` (retrieve/reconcile degraded).
+unverifiable) or empty `api_key` (retrieve/reconcile degraded). At runtime, an empty
+`hmac_secret` is **fail-closed**: both `parseWebhook()` and `parseReturn()` reject every
+delivery with `missing_hmac_secret` → 400 (an empty HMAC key is forgeable by anyone),
+matching the Stripe/MyFatoorah precedent.

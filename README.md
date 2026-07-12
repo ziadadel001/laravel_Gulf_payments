@@ -23,8 +23,9 @@ a `suggest` dependency, pulled in on demand by `php artisan payments:install`. A
 project that never selects Stripe never drags `stripe/stripe-php` into its
 `vendor/`. Every optional schema module and business preset is opt-in too —
 with everything left at its default the package runs on 2 tables and makes
-zero extra queries. Stripe is gateway #1 and **Paymob (Egypt / MENA)** is gateway
-#2 — the proof the config-driven architecture generalizes (see [Gateways](#gateways)).
+zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is gateway #2, and
+**MyFatoorah (Kuwait / GCC / MENA)** is gateway #3 — the proof the config-driven
+architecture generalizes (see [Gateways](#gateways)).
 
 ## Zero-code Stripe in 5 minutes
 
@@ -1169,13 +1170,14 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 
 ## Gateways
 
-Two real drivers ship today; each is one driver class + one config block. Adding a
+Three real drivers ship today; each is one driver class + one config block. Adding a
 gateway never touches the frozen `GatewayDriver` contract.
 
 | Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
 | ------- | ------- | ---------- | ------------- | ------------ | ----- |
 | **Stripe** | Global | `payment_intent`, `hosted_checkout`, `authorize_capture`, `save_card`, Connect | capture / void / refund (+ full RefundManagement, Connect money movement) | Webhook (+ SCA return) | fullest-featured reference |
 | **Paymob** | Egypt / KSA / UAE / Oman | `hosted_checkout` (Unified Intention API → Unified Checkout redirect) | capture / void / refund (full + partial) | Webhook (authoritative) **+** browser return | [`docs/gateways/paymob.md`](docs/gateways/paymob.md) |
+| **MyFatoorah** | Kuwait / KSA / UAE / Qatar / Bahrain / Oman / Jordan / Egypt | `hosted_checkout` (v2 `SendPayment` → hosted invoice redirect; KNET, mada, cards, Apple Pay) | refund (full + partial + repeated partial) | Webhook V2 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md) |
 
 ### Paymob (Egypt / MENA)
 
@@ -1215,6 +1217,49 @@ is a dashboard Integration-ID property), saved cards, connect — is disclaimed
 **loudly** via `supports()` + a boot-time `ConfigValidator` failure, never on a live
 charge. Full capability table, HMAC field orders and the reference model are in
 [`docs/gateways/paymob.md`](docs/gateways/paymob.md).
+
+### MyFatoorah (Kuwait / GCC / MENA)
+
+MyFatoorah is the package's **third** real gateway (v2.3.0) — a hosted-page-first
+aggregator for the Gulf and wider MENA market (KNET, mada, cards, Apple Pay picked on
+MyFatoorah's own page). Like Paymob it is **additive and zero-new-dependency**: it
+rides the shared HTTP seam, so the Stripe path stays byte-identical.
+
+```bash
+php artisan payments:install --gateway=myfatoorah   # writes the MYFATOORAH_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.myfatoorah block, then:
+'flows' => [
+    'pay_link_myfatoorah' => [
+        'gateway' => 'myfatoorah',
+        'strategy' => 'hosted_checkout',
+        'params' => ['mode' => 'payment'],
+    ],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_myfatoorah')
+    ->charge(Money::of('12.500', 'KWD'))   // MAJOR-unit decimals (KWD is 3-decimal)
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the MyFatoorah hosted invoice page
+```
+
+MyFatoorah's **Webhook V2 is authoritative** (`MyFatoorah-Signature`, an event-specific
+HMAC-SHA256). The browser return is **unsigned** — it carries only `?paymentId`, so the
+driver's `parseReturn()` confirms it with a **server-side `GetPaymentStatus` retrieve**
+(the `SupportsReturnConfirmation` contract sanctions exactly this), and both channels
+collapse onto one dedupe slot. The ledger is **single-axis**: the row is keyed on the
+`InvoiceId` and never re-keyed. Refunds (full / partial / repeated partial) ride the
+frozen `Payments::refund()`. Everything MyFatoorah v2 does not do — `payment_intent`
+(embedded is v3-only), `authorize_capture` (no capture/void endpoint), saved cards,
+connect/marketplace — is disclaimed **loudly** via `supports()` + a boot-time
+`ConfigValidator` failure. The country-scoped token + per-country base-URL table, the
+Webhook-V2 setup, and the HMAC field-order sandbox-verify caveat are in
+[`docs/gateways/myfatoorah.md`](docs/gateways/myfatoorah.md).
 
 ## Architecture
 
