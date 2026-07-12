@@ -6,6 +6,7 @@ Release notes for `gulf/payments`, one entry per tag. Each links to the full
 
 | Version | Date | Highlight |
 |---|---|---|
+| [v2.7.0](#v270) | 2026-07-12 | **Tap** (KNET/mada/GCC) — the sixth gateway |
 | [v2.6.0](#v260) | 2026-07-12 | Completeness pass — docs, catalog, hygiene |
 | [v2.5.1](#v251) | 2026-07-12 | Installer offers to `composer require` a gateway SDK |
 | [v2.5.0](#v250) | 2026-07-12 | **Tamara** (BNPL, 5 GCC) + the webhook-driven-authorise seam |
@@ -15,12 +16,22 @@ Release notes for `gulf/payments`, one entry per tag. Each links to the full
 | [v2.1.0](#v210) | 2026-07-12 | Completeness + zero-code DX + install kit |
 | [v2.0.0](#v200) | 2026-07-11 | "Complete Stripe" — refunds, vault, Connect |
 
-Five payment gateways — **Stripe, Paymob, MyFatoorah, Tabby, Tamara** — on one
+Six payment gateways — **Stripe, Paymob, MyFatoorah, Tabby, Tamara, Tap** — on one
 byte-identical frozen `GatewayDriver` contract, each with its own webhook-integrity
 scheme, **zero new runtime dependencies**. Every driver is integrable with **config +
 facade calls + `payments:install` only** (no gateway-integration code).
 
 ---
+
+## v2.7.0
+**Tap Payments (KNET/mada/GCC cards), the sixth gateway.** A hosted-page-first card PSP
+— `POST /v2/charges` → `transaction.url` redirect; authorize → capture (charge-on-`auth_`,
+cumulative) → void → refund. A sixth distinct verification scheme: the `hashstring`
+HMAC-SHA256 (hex) over a label-prefixed field concatenation with the amount
+currency-decimal-formatted before hashing. The cleanest additive driver yet — **zero
+shared-code changes**, byte-identical frozen contract, no new dependency. Fable-certified
+after fixing one refund-webhook overlay defect (the MyFatoorah-blocker class) pre-tag.
+→ [CHANGELOG](CHANGELOG.md#270--2026-07-12)
 
 ## v2.6.0
 **Completeness pass — docs, catalog & hygiene.** A whole-package audit for remaining
@@ -84,7 +95,7 @@ with the [GitHub CLI](https://cli.github.com/) installed and authenticated
 section as the notes:
 
 ```bash
-for tag in v2.0.0 v2.1.0 v2.2.0 v2.3.0 v2.4.0 v2.5.0 v2.5.1 v2.6.0; do
+for tag in v2.0.0 v2.1.0 v2.2.0 v2.3.0 v2.4.0 v2.5.0 v2.5.1 v2.6.0 v2.7.0; do
   gh release create "$tag" --title "$tag" --notes "$(gh api repos/:owner/:repo/contents/CHANGELOG.md >/dev/null 2>&1; echo "See CHANGELOG.md for ${tag}.")" || true
 done
 ```
