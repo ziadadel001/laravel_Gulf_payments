@@ -1,0 +1,50 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+/**
+ * OPT-IN Fawry / FawryPay RETURN (browser redirect) controller published by
+ * `php artisan payments:install --gateway=fawry --stubs`.
+ *
+ * Fawry's server-to-server Notification V2 (POST /payments/webhook/fawry) is the AUTHORITATIVE
+ * source of payment status; this browser return (the hosted CARD page's redirect back to your
+ * `returnUrl`) is a belt-and-braces confirmation that collapses onto the same dedupe slot.
+ *
+ * ── Why a forwarding stub? ─────────────────────────────────────────────────────
+ * Fawry redirects the browser back to your `returnUrl` with the ChargeResponse fields
+ * (`merchantRefNumber`, `referenceNumber`, `orderStatus`, `signature`, …). The package's own
+ * return ingress is a GET route (GET /payments/webhook/fawry/return), so this controller
+ * bridges the two: it forwards every returned field VERBATIM as a query string to that package
+ * route, where parseReturn() reads `merchantRefNumber` and RETRIEVE-CONFIRMS via Fawry's
+ * Status V2 (the redirect's own `signature` layout is UNPUBLISHED, so the return is never
+ * trusted alone — the server-side retrieve IS the integrity signal).
+ *
+ * $request->all() captures both the query string (Fawry's documented GET redirect) and any
+ * POSTed body, so this works whichever way your Fawry channel is configured to return.
+ *
+ * IMPORTANT: parseReturn() confirms server-side; this controller must NOT filter or rename
+ * fields — forward them untouched.
+ *
+ * The route is deliberately CSRF-exempt (a cross-site return carries no CSRF token) — see
+ * routes-fawry-return.php.stub.
+ *
+ * Delete this file (and the route fragment) if you point Fawry's `returnUrl` at your own page
+ * (which must forward at least `merchantRefNumber` to the package GET return route).
+ */
+final class FawryReturnController
+{
+    public function __invoke(Request $request): RedirectResponse
+    {
+        $prefix = trim((string) config('payments.webhooks.prefix', 'payments/webhook'), '/');
+
+        // Forward every returned field verbatim to the package's GET return route.
+        return redirect()->to(
+            url($prefix.'/fawry/return').'?'.http_build_query($request->all())
+        );
+    }
+}

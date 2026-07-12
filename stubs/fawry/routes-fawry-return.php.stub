@@ -1,0 +1,23 @@
+use App\Http\Controllers\Payments\FawryReturnController;
+use Illuminate\Support\Facades\Route;
+
+/*
+ * OPT-IN Fawry / FawryPay RETURN (browser redirect) route published by
+ * `php artisan payments:install --gateway=fawry --stubs`.
+ *
+ * Fawry redirects the customer's browser back to your `returnUrl` after the hosted CARD page,
+ * carrying the ChargeResponse fields (incl. `merchantRefNumber`). Point your Fawry return URL
+ * at THIS URI. The controller forwards every returned field verbatim to the package's own
+ * GET /payments/webhook/fawry/return route (enable
+ * config('payments.webhooks.return_url_enabled')), where parseReturn() RETRIEVE-CONFIRMS the
+ * payment via Fawry's Status V2 and normalizes it.
+ *
+ * The route matches BOTH GET and POST (Fawry's documented return is a GET querystring; some
+ * channels POST) and uses the `api` middleware group so it is CSRF-EXEMPT — a cross-site return
+ * carries no CSRF token, and this is a stateless redirect forwarder. The package's
+ * POST /payments/webhook/fawry Notification V2 stays AUTHORITATIVE for payment status; this
+ * return is a belt-and-braces confirmation.
+ */
+Route::match(['get', 'post'], 'payments/return/fawry', FawryReturnController::class)
+    ->middleware('api')
+    ->name('payments.return.fawry');

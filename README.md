@@ -27,8 +27,9 @@ zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is #2,
 **MyFatoorah (Kuwait / GCC / MENA)** is #3, **Tabby (BNPL — KSA / UAE / Kuwait)** is #4,
 **Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5, **Tap (KNET / mada /
 GCC cards / Apple Pay)** is #6, **PayTabs (mada / cards — KSA / UAE / Egypt / GCC)**
-is #7, and **Amazon Payment Services (APS / ex-PayFort — cards / mada, Egypt / UAE /
-KSA / GCC)** is #8 — the proof the config-driven architecture generalizes (see
+is #7, **Amazon Payment Services (APS / ex-PayFort — cards / mada, Egypt / UAE /
+KSA / GCC)** is #8, and **Fawry / FawryPay (Egypt — cards / wallets / PayAtFawry
+cash)** is #9 — the proof the config-driven architecture generalizes (see
 [Gateways](#gateways)).
 
 ## Zero-code Stripe in 5 minutes
@@ -1176,7 +1177,7 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 
 ## Gateways
 
-Eight real drivers ship today; each is one driver class + one config block. Adding a
+Nine real drivers ship today; each is one driver class + one config block. Adding a
 gateway never touches the frozen `GatewayDriver` contract.
 
 | Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
@@ -1189,6 +1190,7 @@ gateway never touches the frozen `GatewayDriver` contract.
 | **Tap** | Kuwait / KSA / UAE / Bahrain / Oman / Qatar / Egypt | `hosted_checkout` **and** `authorize_capture` (KNET / mada / GCC cards / Apple Pay → hosted-page redirect; real card 3DS) | capture (full + partial, via charge-on-authorize) / void / refund (full + partial) | Webhook — `hashstring` HMAC-SHA256 (authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/tap.md`](docs/gateways/tap.md) |
 | **PayTabs** | KSA / UAE / Egypt / Oman / Jordan / Global | `hosted_checkout` **and** `authorize_capture` (mada / cards / KNET → hosted-page redirect; real card 3DS) | capture (full + partial) / void / refund (full + partial) — one endpoint, switching `tran_type` | Webhook — raw-body HMAC-SHA256 (authoritative) **+** signed, retrieve-confirmed browser return | [`docs/gateways/paytabs.md`](docs/gateways/paytabs.md) |
 | **Amazon Payment Services** (ex-PayFort) | Egypt / UAE / KSA / Jordan / GCC | `hosted_checkout` **and** `authorize_capture` (cards / mada / Apple Pay / KNET → **form-POST** redirect via `payments::post-redirect`; real card 3DS) | capture (full + partial) / void (full-only) / refund (full + partial) | Webhook — two-phrase SHA (authoritative) **+** signed browser return | [`docs/gateways/aps.md`](docs/gateways/aps.md) |
+| **Fawry / FawryPay** | Egypt | `hosted_checkout` **and** `authorize_capture` (the **PayAtFawry** reference-code cash model → **no redirect**, row sits `processing` for days; cards → **form-POST** redirect via `payments::post-redirect`; wallets; real card 3DS) | capture (full + partial) / void (**routed**: unpaid reference or card hold) / refund (full + partial) | Webhook — **plain secret-suffixed SHA-256** (NOT HMAC; authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/fawry.md`](docs/gateways/fawry.md) |
 
 ### Install one gateway, several, or all — and what each needs
 
@@ -1230,6 +1232,7 @@ pure HTTP (**zero** extra Composer dependencies). `payments:install` seeds these
 | **Tap** | none | `TAP_SECRET_KEY`, `TAP_MERCHANT_ID`, `TAP_BASE_URL`, `TAP_LANG_CODE` | — |
 | **PayTabs** | none | `PAYTABS_PROFILE_ID`, `PAYTABS_SERVER_KEY`, `PAYTABS_CLIENT_KEY` (optional), `PAYTABS_BASE_URL` (region host — **required**, no default) | publish the opt-in return stub (`--stubs`) + enable `return_url_enabled` for the browser return |
 | **Amazon Payment Services** (ex-PayFort) | none | `APS_ACCESS_CODE`, `APS_MERCHANT_IDENTIFIER`, `APS_SHA_REQUEST_PHRASE`, `APS_SHA_RESPONSE_PHRASE`, `APS_SHA_TYPE` (sha256), `APS_TEST_MODE`, `APS_DEFAULT_CUSTOMER_EMAIL` | render `payments::post-redirect` at the checkout touchpoint (form-POST); publish the opt-in return stub (`--stubs`) for the browser return |
+| **Fawry / FawryPay** | none | `FAWRY_MERCHANT_CODE`, `FAWRY_SECURE_KEY`, `FAWRY_BASE_URL` (staging default; prod requires the explicit host) | schedule `ReconcilePendingPayments` (the PayAtFawry `processing` reference sits for days); render `payments::post-redirect` for the CARD form-POST; publish the opt-in return stub (`--stubs`) for the browser return |
 
 Test vs live is selected by the **key prefix** (`sk_test_`/`sk_live_`), the per-gateway
 `*_BASE_URL`, or APS's `APS_TEST_MODE` host pair — there is no separate test-mode flag for
@@ -1575,6 +1578,53 @@ Paymob alternate-reference mechanism). `ThreeDSecure` is honestly **true**; `Cre
 `ManageCustomers` / `OffSession` / `SetupIntent`, and `NativeIdempotency` are disclaimed **loudly**.
 The two-phrase signature, the form-POST recipe, the capture-cumulative / refund-increment asymmetry,
 and the zero-code tiers are in [`docs/gateways/aps.md`](docs/gateways/aps.md).
+
+### Fawry / FawryPay (Egypt — cards / wallets / PayAtFawry cash)
+
+Fawry is the package's **ninth** real gateway (v2.10.0) — Egypt's dominant "pay-anywhere" network.
+Like the other regional drivers it is **additive and zero-new-dependency** (it rides the shared HTTP
+seam), so the Stripe path stays byte-identical — and it needed **zero shared-code changes** (the
+frozen contract, `NormalizedEvent`, `PaymentStateMachine`, and the ingress are all untouched; it
+reuses the `payments::post-redirect` view APS introduced).
+
+```bash
+php artisan payments:install --gateway=fawry   # writes the FAWRY_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.fawry block, then:
+'flows' => [
+    'pay_link_fawry' => ['gateway' => 'fawry', 'strategy' => 'hosted_checkout', 'params' => ['mode' => 'payment']],
+    'pay_auth_fawry' => ['gateway' => 'fawry', 'strategy' => 'authorize_capture', 'params' => ['capture' => 'manual']],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_fawry')->charge(Money::of('250.00', 'EGP'))->execute();
+
+// PayAtFawry returns NO redirect — the row sits at `processing`; show the cash reference:
+if ($pending->status() === PaymentStatus::Processing && $pending->redirectUrl() === null) {
+    $reference = $pending->result()->raw->get('referenceNumber');   // customer pays this at any Fawry outlet
+}
+```
+
+**The defining trait:** a `PayAtFawry` checkout makes a server-to-server charge and returns **no
+redirect** — the row sits at the existing `processing` status for **days** until the customer pays
+cash against the `referenceNumber` at any Fawry outlet / ATM / app, and the Notification V2 webhook
+flips it to `PAID` (a state *duration*, not a new operation — no new `PaymentStatus`; schedule
+`ReconcilePendingPayments`, which polls and never abandons the row). The `CARD` branch instead
+returns a signed **`RedirectPost`** rendered by the shipped `payments::post-redirect` view; `MWALLET`
+mirrors the pending posture. The make-or-break is a **plain secret-suffixed SHA-256** verify — NOT
+HMAC: `hash('sha256', field-concatenation . secure_key)`; the `secure_key` **is** the auth (no
+bearer token), suffixed into every request and the webhook `messageSignature` (a BODY field).
+Amounts are **major-unit 2dp EGP strings**; the ledger is **single-axis** (keyed on
+`merchant_reference`, never re-keyed). `void()` is **routed** (an unpaid reference →
+`cancel-unpaid-order`; a card hold → `payment/cancel`); `refund()` resolves the Fawry
+`referenceNumber` first. `ThreeDSecure` is honestly **true**; `CreateIntent`, `ManageCustomers` /
+`OffSession` / `SetupIntent`, and `NativeIdempotency` are disclaimed **loudly**. The pending model,
+the plain-SHA signature (with the three traps and the worked example), the routed void, the
+capture-cumulative / refund-increment asymmetry, and the zero-code tiers are in
+[`docs/gateways/fawry.md`](docs/gateways/fawry.md).
 
 ## Architecture
 

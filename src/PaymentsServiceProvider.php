@@ -28,6 +28,8 @@ use Gulf\Payments\Flows\RecurringFlow;
 use Gulf\Payments\Flows\SaveCardFlow;
 use Gulf\Payments\Gateways\Aps\ApsInstaller;
 use Gulf\Payments\Gateways\Aps\ApsServiceProvider;
+use Gulf\Payments\Gateways\Fawry\FawryInstaller;
+use Gulf\Payments\Gateways\Fawry\FawryServiceProvider;
 use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahInstaller;
 use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahServiceProvider;
 use Gulf\Payments\Gateways\Paymob\PaymobInstaller;
@@ -335,6 +337,15 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.aps') !== null) {
             $this->app->register(ApsServiceProvider::class);
         }
+
+        // v2.10.0 (Fawry / FawryPay): the standalone Fawry provider (its own config VO +
+        // signature/parser/mapper/driver bindings), registered ONLY when the additive fawry
+        // gateway block is present — mirroring the Stripe/Paymob/MyFatoorah/Tabby/Tamara/Tap/
+        // PayTabs/APS guards exactly, so a Stripe-only (or any non-Fawry) install is
+        // byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.fawry') !== null) {
+            $this->app->register(FawryServiceProvider::class);
+        }
     }
 
     /**
@@ -395,6 +406,13 @@ class PaymentsServiceProvider extends ServiceProvider
             // post-redirect / minor-unit / return-route setup notes before the commented
             // gateway block is uncommented (no runtime driver dependency).
             $registry->register($app->make(ApsInstaller::class));
+
+            // v2.10.0 (Fawry): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=fawry` writes the FAWRY_* env keys + prints the
+            // plain-SHA-not-HMAC / PayAtFawry-pending-model / staging-default-host / EGP-only /
+            // return-route setup notes before the commented gateway block is uncommented (no
+            // runtime driver dependency).
+            $registry->register($app->make(FawryInstaller::class));
 
             return $registry;
         });

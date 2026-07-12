@@ -593,6 +593,38 @@ return [
         //     ],
         // ],
 
+        // Fawry / FawryPay (Egypt — hosted card page + mobile wallets + the PayAtFawry
+        // reference-code cash model) — the package's 9th driver. Uses the `hosted_checkout`
+        // flow (and `authorize_capture` for card auth-holds). A PayAtFawry checkout returns
+        // NO redirect: the row sits at `processing` (for DAYS, legitimately) and the customer
+        // pays cash against $pending->result()->raw->get('referenceNumber') at any Fawry
+        // outlet; the Notification V2 webhook flips it to PAID. THE SIGNATURE IS THE AUTH:
+        // no bearer token — every request carries a plain secret-suffixed SHA-256 signature
+        // (NOT HMAC), and the webhook messageSignature is verified the same way. Amounts are
+        // MAJOR-unit 2dp EGP strings. Shipped COMMENTED like the tabby/tamara/tap/paytabs/aps
+        // stubs; uncomment + set the env to enable.
+        // 'fawry' => [
+        //     'driver' => \Gulf\Payments\Gateways\Fawry\FawryGateway::class,
+        //     'merchant_code' => env('FAWRY_MERCHANT_CODE'),
+        //     'secure_key' => env('FAWRY_SECURE_KEY'),        // the merchant secure hash key — signs EVERYTHING
+        //     // STAGING by default (money-safe): production requires the explicit prod host
+        //     // (https://www.atfawry.com — confirm against your onboarding pack).
+        //     'base_url' => env('FAWRY_BASE_URL', 'https://atfawry.fawrystaging.com'),
+        //     'currencies' => ['EGP'],                        // Fawry is Egypt-domestic
+        //     'timeout' => env('FAWRY_TIMEOUT', 30),
+        //     'defaults' => [
+        //         'payment_method' => 'PayAtFawry',           // PayAtFawry | CARD | MWALLET | VALU
+        //         'customer_mobile' => env('FAWRY_DEFAULT_CUSTOMER_MOBILE'), // 01xxxxxxxxx — Fawry SMSes the reference
+        //         'customer_email' => env('FAWRY_DEFAULT_CUSTOMER_EMAIL'),
+        //         'customer_name' => 'Customer',
+        //         'language' => 'en-gb',                      // en-gb | ar-eg
+        //         'description' => 'Order payment',
+        //         'payment_expiry_hours' => null,             // null => Fawry account default (reference TTL)
+        //         'checkout_init_path' => '/fawrypay-api/api/payments/init', // hosted CARD page entry (verify in sandbox)
+        //         'order_webhook_url' => null,                // null => url({webhooks.prefix}/fawry)
+        //     ],
+        // ],
+
     ],
 
     /*

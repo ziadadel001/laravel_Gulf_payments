@@ -5,6 +5,51 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.0] — 2026-07-13
+
+**Fawry / FawryPay — the package's NINTH gateway** (Egypt — hosted card page + mobile wallets + the
+reference-code `PayAtFawry` cash-at-outlet model). Both the `hosted_checkout` AND `authorize_capture`
+flows light up **config-only**. The frozen `GatewayDriver` contract, `RedirectAction`, `ActionType`,
+`NormalizedEvent`, `PaymentStateMachine`, `PaymentTransitioner`, and the `WebhookController` ingress
+are all **byte-identical**; **zero new Composer dependencies** (the driver rides
+`Concerns\SendsHttpRequests`, no SDK). A non-Fawry install never loads a line of Fawry.
+
+### Added — the Fawry driver (`src/Gateways/Fawry/`)
+
+- **`FawryGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`) — the defining
+  trait: a **`PayAtFawry` checkout returns NO redirect** — the row sits at the existing `processing`
+  status (for DAYS, legitimately) with the cash `referenceNumber` in `raw`, resolved by the
+  Notification V2 webhook (a state DURATION, not a new operation — **no new `PaymentStatus` case**).
+  The `CARD` branch returns a signed `RedirectPost` (reusing the `payments::post-redirect` view);
+  `MWALLET` mirrors the pending posture. Real dedicated ops: `authorize` (card, token-first,
+  `authCaptureModePayment`), `capture` (partial via `captureAmount` + a REQUIRED `Status V2` follow-up
+  for the CUMULATIVE), a **routed** `void` (unpaid reference → `cancel-unpaid-order`; card hold →
+  `payment/cancel`), `refund` (resolves the Fawry `referenceNumber` first; returns the INCREMENT),
+  and `retrieve` via `Status V2`. **THE SIGNATURE IS THE AUTH** — no bearer token; amounts are
+  MAJOR-unit 2dp EGP strings.
+- **`FawrySignature`** (foundation, shipped v2.10.0) — the make-or-break: a **plain secret-suffixed
+  SHA-256, NOT HMAC** (`hash('sha256', implode('', $values) . $secure_key)`) over each endpoint's
+  exact field order; one 2dp amount formatter feeds both the body and the digest. The worked-example
+  digest (`98fc7b38…`) and the `hash_hmac`-would-be-wrong negative are test-locked.
+- **`FawryWebhookParser`** — fail-closed on an empty secret FIRST (the `messageSignature` is a BODY
+  field, not a header); a `NEW`/`PENDING` order-creation notification → **200-ignore** (null); `PAID`
+  → `amountCaptured = orderAmount` (the fee-EXCLUSIVE figure, NOT `paymentAmount`); `REFUNDED`/
+  `PARTIAL_REFUNDED` → `amountRefunded = null` (the Tap F1 overlay-safe posture) with the
+  `paymentRefrenceNumber` dedupe discriminator; single-axis `gatewayReference = merchantRefNumber`
+  (`alternateReferences = []`); fixed-sentinel eventId so the retrieve-confirmed return and the
+  webhook collapse onto ONE dedupe slot.
+- **`FawryConfig`** (foundation; staging-default base URL, EGP allow-list), **`FawryStatusMapper`**
+  (the 7-status table, channel-aware `NEW`/`PENDING`, loud on unknown), **`FawryErrorMapper`** (the
+  200-with-error-body router + the 9946/9935/9954 mappings) — all shipped in the foundation —
+  plus **`FawryServiceProvider`** (config-gated, auto-registered) and **`FawryInstaller`** + the
+  opt-in return stub.
+
+### Wiring (additive only)
+
+- `config/payments.php` — a commented `gateways.fawry` block; `PaymentsServiceProvider` — the ninth
+  config-gated provider guard + the unconditional `FawryInstaller` registration;
+  `docs/gateways/fawry.md`; README gateway-matrix + install-table + per-gateway section.
+
 ## [2.9.0] — 2026-07-13
 
 **Amazon Payment Services (APS / ex-PayFort) — the package's EIGHTH gateway and its FIRST
