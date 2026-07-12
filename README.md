@@ -23,7 +23,8 @@ a `suggest` dependency, pulled in on demand by `php artisan payments:install`. A
 project that never selects Stripe never drags `stripe/stripe-php` into its
 `vendor/`. Every optional schema module and business preset is opt-in too —
 with everything left at its default the package runs on 2 tables and makes
-zero extra queries. Stripe is gateway #1; the architecture is built for more.
+zero extra queries. Stripe is gateway #1 and **Paymob (Egypt / MENA)** is gateway
+#2 — the proof the config-driven architecture generalizes (see [Gateways](#gateways)).
 
 ## Zero-code Stripe in 5 minutes
 
@@ -1165,6 +1166,55 @@ Need bespoke orchestration? Point a flow at your own strategy class:
 ```php
 Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 ```
+
+## Gateways
+
+Two real drivers ship today; each is one driver class + one config block. Adding a
+gateway never touches the frozen `GatewayDriver` contract.
+
+| Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
+| ------- | ------- | ---------- | ------------- | ------------ | ----- |
+| **Stripe** | Global | `payment_intent`, `hosted_checkout`, `authorize_capture`, `save_card`, Connect | capture / void / refund (+ full RefundManagement, Connect money movement) | Webhook (+ SCA return) | fullest-featured reference |
+| **Paymob** | Egypt / KSA / UAE / Oman | `hosted_checkout` (Unified Intention API → Unified Checkout redirect) | capture / void / refund (full + partial) | Webhook (authoritative) **+** browser return | [`docs/gateways/paymob.md`](docs/gateways/paymob.md) |
+
+### Paymob (Egypt / MENA)
+
+Paymob is the package's **second** real gateway (v2.2.0) — a smallest-viable-first
+driver targeting the MENA market (cards, mobile wallets, BNPL via the hosted
+Unified Checkout). It is **additive and zero-new-dependency**: it rides the shared
+HTTP seam, so nothing is dragged into `vendor/` and the Stripe path is byte-identical.
+
+```bash
+php artisan payments:install --gateway=paymob   # writes the PAYMOB_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.paymob block, then:
+'flows' => [
+    'pay_link_paymob' => [
+        'gateway' => 'paymob',
+        'strategy' => 'hosted_checkout',
+        'params' => ['success_url' => '/pay/success', 'cancel_url' => '/pay/cancel'],
+    ],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_paymob')
+    ->charge(Money::of('40.00', 'EGP'))
+    ->execute();
+
+return redirect($pending->redirectUrl());   // → the Unified Checkout hosted page
+```
+
+Paymob's server-to-server **webhook is authoritative**; the browser return is UX
+only, and both collapse onto one dedupe slot. Refunds/capture/void ride the frozen
+primitives (`Payments::refund()` / `capture()` / `void()`). Everything Paymob does
+not do — `payment_intent` (no client-confirm intent), `authorize_capture` (Auth/Cap
+is a dashboard Integration-ID property), saved cards, connect — is disclaimed
+**loudly** via `supports()` + a boot-time `ConfigValidator` failure, never on a live
+charge. Full capability table, HMAC field orders and the reference model are in
+[`docs/gateways/paymob.md`](docs/gateways/paymob.md).
 
 ## Architecture
 

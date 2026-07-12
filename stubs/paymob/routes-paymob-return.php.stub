@@ -1,0 +1,18 @@
+use App\Http\Controllers\Payments\PaymobReturnController;
+use Illuminate\Support\Facades\Route;
+
+/*
+ * OPT-IN Paymob RETURN (browser redirect) route published by
+ * `php artisan payments:install --gateway=paymob --stubs`.
+ *
+ * gulf/payments can answer the return itself at GET /payments/webhook/paymob/return
+ * (enable config('payments.webhooks.return_url_enabled')). Keep this fragment only
+ * if you published the opt-in PaymobReturnController to render your own success /
+ * pending page. Point the Paymob dashboard "Redirection URL" at this URI.
+ *
+ * Note: Paymob's POST callback (/payments/webhook/paymob) stays authoritative for
+ * payment status — this GET route is UX only.
+ */
+Route::get('payments/return/paymob', PaymobReturnController::class)
+    ->middleware('web')
+    ->name('payments.return.paymob');

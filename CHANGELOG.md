@@ -5,6 +5,62 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] — 2026-07-12
+
+**Paymob (Egypt / MENA) — the package's SECOND real gateway.** The proof the
+config-driven, gateway-agnostic architecture generalizes beyond Stripe. Additive and
+**zero-new-dependency**: the frozen `GatewayDriver` contract is **byte-identical**,
+every existing driver (Stripe, Fake) behaves identically, and no composer package is
+added (the driver rides `Concerns\SendsHttpRequests`). Posture: smallest-viable-first
+driver — solid `hosted_checkout` + `refund`/partial + `capture`/`void` + return
+ingress. Every disclaim is loud (`supports()` honesty + a boot-time `ConfigValidator`
+failure), never silent.
+
+### Added — Paymob driver
+
+- **`PaymobGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation`)
+  built against Paymob's **Unified Intention API v1** (single secret-key call, no
+  token lifecycle). `createCheckoutSession` → `POST /v1/intention/` → a self-built
+  Unified Checkout redirect (`ActionType::Redirect`); `capture` / `void` / `refund`
+  (full + partial) by transaction id; `retrieve` via the legacy Bearer auth-token
+  (by-txn-id → by-order-id 404 fallback, parent-transaction follow).
+- **HMAC-SHA512 callback verification** (`PaymobHmac`) — the exact documented 20-value
+  concatenation, two key maps (nested POST webhook / flat GET return), `hash_equals`
+  comparison; a bad or absent `hmac` → `WebhookSignatureException` (→ 400).
+- **The reference round-trip model** — the row is keyed on the Paymob **order id** at
+  initiation; the callback's canonical reference is the **transaction id**. Confirmed
+  via the one sanctioned core evolution: `NormalizedEvent` grew a trailing,
+  default-`[]` `$alternateReferences`, and `WebhookController::ingest()` a guarded
+  fallback loop that re-keys the row order-id → txn-id on first confirmation (the same
+  mechanism that upgrades a Stripe `cs_` row to its `pi_`). Every existing driver emits
+  `[]` → the branch never runs → **byte-identical ingress**.
+- **Both confirmation channels collapse onto one dedupe slot** — the browser return
+  (`parseReturn`) and the server webhook (`parseWebhook`) for the same transaction
+  synthesize the identical `EventDedup` id, so the payment is applied at most once.
+- **Config, installer, docs** — a shipped-commented `gateways.paymob` block;
+  `PaymobInstaller` (registered in `payments:install`, `--gateway=paymob`, zero SDK,
+  the six `PAYMOB_*` keys, an opt-in return-forwarding controller stub, dashboard
+  setup notes incl. the four region base URLs); `docs/gateways/paymob.md`.
+- **Honest capability table** — `HostedCheckout` / `Capture` / `PartialCapture` /
+  `Void` / `Refund` / `PartialRefund` / `ThreeDSecure` / `Webhooks` are true;
+  `CreateIntent`, `Authorize`, saved-card/off-session, `RefundManagement`, connect and
+  money-movement are disclaimed (a flow requiring one fails at `ConfigValidator` boot).
+- **Conformance + feature coverage** — `PaymobDriverConformanceTest` (the
+  alternates-aware reference round-trip for BOTH channels + the return/webhook eventId
+  collapse via `returnFixtures()` + the disclaim half of the capability-honesty check,
+  a first) and an end-to-end flow test through the real facade → flow → controller.
+
+### Changed — additive core seam (default-preserving)
+
+- `Data\NormalizedEvent` — trailing `public array $alternateReferences = []` (the
+  class's own sanctioned "append trailing default-valued parameter" evolution).
+- `Webhooks\WebhookController::ingest()` — one guarded alternate-reference fallback
+  loop after the primary/`sessionReference` miss, before the 202-no-consume gate; runs
+  only when alternates are non-empty (Stripe path byte-identical).
+- `Testing\DriverConformanceTest` — Assertion 5 is alternates-aware and a new optional
+  `returnFixtures()` + return/webhook collapse assertion (defaults preserve every
+  existing subclass).
+
 ## [2.1.0] — 2026-07-11
 
 Completeness + **zero-code Stripe DX**. A Fable-led discovery → triage → build → judge-QA loop

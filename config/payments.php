@@ -359,6 +359,28 @@ return [
 
         // 'paypal' => ['driver' => PayPalGateway::class, ...],
 
+        // Paymob (Egypt / KSA / UAE / Oman) — the package's 2nd real driver
+        // (hosted checkout + refunds + capture/void + browser-return ingress).
+        // Shipped COMMENTED like the paypal stub: an opt-in template the installer
+        // (`payments:install --gateway=paymob`) activates. Uncomment + fill the env
+        // keys to enable. Region IS the base URL; test vs live is the KEYS, not the
+        // URL — so there is deliberately no test_mode flag.
+        // 'paymob' => [
+        //     'driver' => \Gulf\Payments\Gateways\Paymob\PaymobGateway::class,
+        //     'secret_key' => env('PAYMOB_SECRET_KEY'),   // sk_test_/sk_live_ — intention + refund/void/capture
+        //     'public_key' => env('PAYMOB_PUBLIC_KEY'),   // pk_ — checkout URL only
+        //     'api_key' => env('PAYMOB_API_KEY'),         // LEGACY — retrieve()/inquiry only; optional
+        //     'hmac_secret' => env('PAYMOB_HMAC_SECRET'), // Dashboard → Developers → Webhooks
+        //     'base_url' => env('PAYMOB_BASE_URL', 'https://accept.paymob.com'),
+        //     // Region base URLs: accept.paymob.com (EG) | ksa.paymob.com (SA) |
+        //     // uae.paymob.com (AE) | oman.paymob.com (OM).
+        //     'integration_ids' => [
+        //         'card' => env('PAYMOB_INTEGRATION_CARD'),     // int; the default payment_methods entry
+        //         'wallet' => env('PAYMOB_INTEGRATION_WALLET'), // optional; appended when set
+        //     ],
+        //     'timeout' => env('PAYMOB_TIMEOUT', 30),
+        // ],
+
     ],
 
     /*

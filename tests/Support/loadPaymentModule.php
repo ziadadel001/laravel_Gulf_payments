@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Gulf\Payments\Tests\Support;
 
 use Gulf\Payments\Support\SchemaFeatures;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -15,7 +16,14 @@ use Illuminate\Support\Facades\Schema;
  * NEVER auto-loaded, so tests that exercise a module must create its table
  * explicitly — this helper is the single place both agents' module tests do so.
  * After running the migration it flushes SchemaFeatures' memoized hasTable()
- * probe so app(SchemaFeatures::class)->enabled('<module>') sees the new table.
+ * probe so app(SchemaFeatures::class)->enabled('<module>') sees the new table,
+ * AND flushes Eloquent's static guardable-columns cache so a column this module
+ * ADDS to an existing table (e.g. connected_accounts -> payments.connected_account_id)
+ * is seen as mass-assignable. That cache (Model::$guardableColumns, keyed by class)
+ * is populated the first time any model is mass-assigned and, being static, would
+ * otherwise survive the per-test app refresh — so an earlier test that touched the
+ * model BEFORE the column existed would poison every later test into silently
+ * dropping the new column on create().
  *
  * Dependency-ordered: modules whose FKs reference another module's table
  * (vault→customers, fees→payouts) also load that dependency first, so a single
@@ -47,6 +55,7 @@ function loadPaymentModule(string $module): void
     // Already created (e.g. a dependency loaded it, or a prior call) — flag only.
     if ($table !== null && Schema::hasTable($table)) {
         app(SchemaFeatures::class)->flush();
+        flushGuardableColumnsCache();
 
         return;
     }
@@ -66,4 +75,19 @@ function loadPaymentModule(string $module): void
     }
 
     app(SchemaFeatures::class)->flush();
+    flushGuardableColumnsCache();
+}
+
+/**
+ * Reset Eloquent's static per-class column listing used by mass-assignment guarding
+ * (Model::$guardableColumns). It memoizes the table's columns the first time a model
+ * is mass-assigned; because it is static it outlives the per-test application refresh,
+ * so once a module ALTERs a table to add a column, models must re-probe the schema to
+ * treat that column as fillable. No public flush exists, so reset it via reflection.
+ */
+function flushGuardableColumnsCache(): void
+{
+    $property = new \ReflectionProperty(Model::class, 'guardableColumns');
+    $property->setAccessible(true);
+    $property->setValue(null, []);
 }

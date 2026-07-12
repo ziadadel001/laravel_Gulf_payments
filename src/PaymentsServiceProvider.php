@@ -26,6 +26,8 @@ use Gulf\Payments\Flows\HostedCheckoutFlow;
 use Gulf\Payments\Flows\PaymentIntentFlow;
 use Gulf\Payments\Flows\RecurringFlow;
 use Gulf\Payments\Flows\SaveCardFlow;
+use Gulf\Payments\Gateways\Paymob\PaymobInstaller;
+use Gulf\Payments\Gateways\Paymob\PaymobServiceProvider;
 use Gulf\Payments\Gateways\Stripe\StripeInstaller;
 use Gulf\Payments\Gateways\Stripe\StripeServiceProvider;
 use Gulf\Payments\Installer\Console\InstallCommand;
@@ -262,6 +264,14 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.stripe') !== null) {
             $this->app->register(StripeServiceProvider::class);
         }
+
+        // v2.2.0 (Paymob): the standalone Paymob provider (its own config VO +
+        // driver bindings), registered ONLY when the additive paymob gateway block
+        // is present — mirroring the Stripe guard exactly, so a Stripe-only install
+        // is byte-identical.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.paymob') !== null) {
+            $this->app->register(PaymobServiceProvider::class);
+        }
     }
 
     /**
@@ -276,6 +286,12 @@ class PaymentsServiceProvider extends ServiceProvider
             if ($app->make(ConfigRepository::class)->get('payments.gateways.stripe') !== null) {
                 $registry->register($app->make(StripeInstaller::class));
             }
+
+            // v2.2.0 (Paymob): registered UNCONDITIONALLY so
+            // `payments:install --gateway=paymob` works even before the commented
+            // gateway block is uncommented (the installer is what writes the env
+            // keys + prints the setup notes; it has no runtime driver dependency).
+            $registry->register($app->make(PaymobInstaller::class));
 
             return $registry;
         });
