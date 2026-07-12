@@ -896,11 +896,13 @@ final class StripeGateway implements GatewayDriver, ManagesCustomers, SupportsCo
     }
 
     // --- v2.0.0 Wave 5: payouts + application-fee refunds (SupportsPayouts) ----
-    // A payout acts on a CONNECTED account, so it carries the "acct_..." reference
-    // and rides the Stripe-Account header on the PLATFORM key (requestOptions('',
-    // $acct) — no idempotency key, header only). The application-fee ops are
-    // PLATFORM-scoped (no header). Each op catches ApiErrorException ->
-    // StripeErrorMapper.
+    // A payout acts on a CONNECTED account, so it rides the Stripe-Account header on
+    // the PLATFORM key (the "acct_..." reference as the header). The MONEY-MOVING ops
+    // (createPayout, refundApplicationFee) ALSO carry a DETERMINISTIC idempotency key
+    // so a retried/concurrent call is deduped by Stripe rather than double-paying;
+    // the READ ops (list/retrieve) carry none (idempotency is irrelevant to a read).
+    // Application-fee ops are PLATFORM-scoped (no header). Each op catches
+    // ApiErrorException -> StripeErrorMapper.
 
     public function createPayout(string $connectedAccountRef, Money $amount): GatewayResponse
     {

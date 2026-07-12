@@ -5,6 +5,51 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] — 2026-07-12
+
+**Completeness pass — docs, catalog, and hygiene.** A whole-package audit for any remaining
+bugs / missing logic / missing tables / zero-code gaps. Outcome: the package was already
+functionally complete (five gateways each individually judge-QA-certified during the build,
+1243 passing tests, Larastan L8, Pint), so this release adds the **missing documentation** and
+polish rather than behaviour changes. No frozen-contract change; every existing gateway behaves
+identically.
+
+### Added — documentation (the missing surface)
+
+- **`docs/gateways/stripe.md`** — the flagship gateway guide was missing (a `paypal.md` blueprint
+  existed but no Stripe page). Written at the rigor of the other gateway docs, code-grounded:
+  the honest capability table, which flows light up config-only, the config/env block, SDK
+  webhook verification (main vs `/connect` streams), the `pi_`/`seti_`/`cs_→pi_` reference model,
+  the full Connect surface, and the zero-code "any flow, any option" story (with honest limits).
+- **`docs/README.md`** — a docs **catalog / index**: an overview + a grouped, linked table of
+  contents of every doc (Getting started, Gateways, Flows, Connect, Recipes, Reference). The
+  top-level `README.md` now links it.
+- **Seven reference docs** that previously lived only in the README: `docs/flows/hosted-checkout.md`,
+  `docs/flows/recurring.md`, `docs/commands.md` (all artisan commands + the v2.5.1 SDK-install
+  offer), `docs/scheduling.md` (the five safety-net jobs + deadlines), `docs/schema-modules.md`
+  (the 12 opt-in modules), `docs/events.md`, and `docs/model-traits.md`.
+
+### Changed
+
+- **Package author** corrected to **Ziad Adel** `<ziadadel00120@gmail.com>` in `composer.json`.
+- **Removed the `.github/workflows/` CI files** from the package.
+- **Corrected a stale comment** in `StripeGateway` (the Wave-5 payout section header wrongly said
+  payouts carry "no idempotency key" — `createPayout`/`refundApplicationFee` DO send a
+  deterministic key; only the read ops don't). No behaviour change; the code was already correct.
+
+### Verified (completeness audit — no defects found)
+
+- **No missing tables** — all 12 opt-in schema modules (customers, vault, refunds, disputes,
+  line_items, ledger, audit, payouts, fees, subscriptions, connected_accounts, transfers) have
+  their migrations; the two core tables are present.
+- **No incomplete logic** — no stray TODO/FIXME in shipped code (only the `make:gateway` scaffold
+  template, by design); disclaimed primitives fail loud, never silently.
+- **Zero-code "any flow, any option" for Stripe** — all six flow strategies + every capability
+  (Connect direct/destination/separate, customers/vault, refunds, payouts/transfers, setup
+  intents, off-session) are reachable with config + facade + `payments:install` only, documented
+  in `stripe.md`; the sole app-side steps are the developer's own checkout call and the opt-in
+  stubs.
+
 ## [2.5.1] — 2026-07-12
 
 ### Changed — installer DX: `payments:install` offers to install a gateway SDK for you

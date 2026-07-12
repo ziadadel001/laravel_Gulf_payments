@@ -146,7 +146,9 @@ via the webhook / return-URL ingress).
 19. [Architecture](#architecture)
 20. [Deferred / not in v2](#deferred--not-in-v2)
 
-Deeper guides live under [`docs/`](docs/): one page per flow
+Deeper guides live under [`docs/`](docs/) — start at the
+[documentation index](docs/README.md) ([`docs/README.md`](docs/README.md)), which links
+every page below. There is one page per flow
 ([`docs/flows/`](docs/flows/)), plus
 [`docs/configuration.md`](docs/configuration.md),
 [`docs/webhooks.md`](docs/webhooks.md),
