@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\FawryReturnController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN Fawry / FawryPay RETURN (browser redirect) route published by
  * `php artisan payments:install --gateway=fawry --stubs`.
@@ -18,6 +15,6 @@ use Illuminate\Support\Facades\Route;
  * POST /payments/webhook/fawry Notification V2 stays AUTHORITATIVE for payment status; this
  * return is a belt-and-braces confirmation.
  */
-Route::match(['get', 'post'], 'payments/return/fawry', FawryReturnController::class)
+\Illuminate\Support\Facades\Route::match(['get', 'post'], 'payments/return/fawry', \App\Http\Controllers\Payments\FawryReturnController::class)
     ->middleware('api')
     ->name('payments.return.fawry');

@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\TamaraReturnController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN Tamara RETURN (browser redirect) route published by
  * `php artisan payments:install --gateway=tamara --stubs`.
@@ -16,6 +13,6 @@ use Illuminate\Support\Facades\Route;
  * server-side GET /orders/{id} retrieve (the redirect itself is unsigned; the order
  * id is recovered from ?order_id or the baked ?tamara_ref, never trusted directly).
  */
-Route::get('payments/return/tamara', TamaraReturnController::class)
+\Illuminate\Support\Facades\Route::get('payments/return/tamara', \App\Http\Controllers\Payments\TamaraReturnController::class)
     ->middleware('web')
     ->name('payments.return.tamara');

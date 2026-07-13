@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\StripeWebhookController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN Stripe webhook route published by `php artisan payments:install`.
  *
@@ -9,6 +6,6 @@ use Illuminate\Support\Facades\Route;
  * want to own the endpoint. Adjust the URI / middleware to taste, then point
  * the Stripe dashboard at it.
  */
-Route::post('payments/webhook/stripe', StripeWebhookController::class)
+\Illuminate\Support\Facades\Route::post('payments/webhook/stripe', \App\Http\Controllers\Payments\StripeWebhookController::class)
     ->middleware('api')
     ->name('payments.webhook.stripe');

@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\MyFatoorahReturnController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN MyFatoorah RETURN (browser redirect) route published by
  * `php artisan payments:install --gateway=myfatoorah --stubs`.
@@ -15,6 +12,6 @@ use Illuminate\Support\Facades\Route;
  * authoritative for payment status — this GET route is UX only, and its integrity
  * signal is a server-side retrieve (the redirect itself is unsigned).
  */
-Route::get('payments/return/myfatoorah', MyFatoorahReturnController::class)
+\Illuminate\Support\Facades\Route::get('payments/return/myfatoorah', \App\Http\Controllers\Payments\MyFatoorahReturnController::class)
     ->middleware('web')
     ->name('payments.return.myfatoorah');

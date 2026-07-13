@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\PayTabsReturnController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN PayTabs RETURN (browser redirect) route published by
  * `php artisan payments:install --gateway=paytabs --stubs`.
@@ -17,6 +14,6 @@ use Illuminate\Support\Facades\Route;
  * package's POST /payments/webhook/paytabs callback stays AUTHORITATIVE for payment
  * status; this return is a belt-and-braces confirmation.
  */
-Route::post('payments/return/paytabs', PayTabsReturnController::class)
+\Illuminate\Support\Facades\Route::post('payments/return/paytabs', \App\Http\Controllers\Payments\PayTabsReturnController::class)
     ->middleware('api')
     ->name('payments.return.paytabs');

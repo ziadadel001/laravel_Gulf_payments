@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\TapReturnController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN Tap RETURN (browser redirect) route published by
  * `php artisan payments:install --gateway=tap --stubs`.
@@ -16,6 +13,6 @@ use Illuminate\Support\Facades\Route;
  * GET /v2/charges|/v2/authorize/{tap_id} retrieve (the redirect itself is unsigned;
  * the tap_id is the gateway-side id on the query, not recovered from your ledger).
  */
-Route::get('payments/return/tap', TapReturnController::class)
+\Illuminate\Support\Facades\Route::get('payments/return/tap', \App\Http\Controllers\Payments\TapReturnController::class)
     ->middleware('web')
     ->name('payments.return.tap');

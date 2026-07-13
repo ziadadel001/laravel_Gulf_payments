@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\PayPalReturnController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN PayPal RETURN (browser redirect) route published by
  * `php artisan payments:install --gateway=paypal --stubs`.
@@ -17,6 +14,6 @@ use Illuminate\Support\Facades\Route;
  * is a stateless redirect forwarder. The package's POST /payments/webhook/paypal webhooks stay
  * AUTHORITATIVE for payment status; this return is a belt-and-braces confirmation.
  */
-Route::match(['get', 'post'], 'payments/return/paypal', PayPalReturnController::class)
+\Illuminate\Support\Facades\Route::match(['get', 'post'], 'payments/return/paypal', \App\Http\Controllers\Payments\PayPalReturnController::class)
     ->middleware('api')
     ->name('payments.return.paypal');

@@ -5,6 +5,24 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.2] — 2026-07-13
+
+### Fixed — the `payments:install --stubs` route fragments (ship-broken out of the box)
+
+Every published route stub began with `use Illuminate\Support\Facades\Route;` (and a controller
+import). The installer APPENDS each fragment verbatim to the app's `routes/web.php` — which already
+imports `Route` — so the moment the routes loaded, PHP fataled with **"Cannot use
+Illuminate\Support\Facades\Route ... because the name is already in use"** (and the `use` statements
+landed mid-file after existing routes). Publishing any gateway's `--stubs` broke the app until the
+duplicate import was removed by hand.
+
+All 11 route stubs (the 8 gateway return routes + the Stripe webhook/checkout fragments) are now
+**self-contained**: no top-level `use` imports — the `Route` facade and the published controller are
+referenced by fully-qualified name inline, so the fragment is valid appended anywhere. A new
+regression test (`RouteStubsAppendableTest`) locks the invariant: it asserts no route stub carries a
+top-level `use`, and it `php -l`-lints each stub appended to a `Route`-importing `routes/web.php`
+(the exact scenario that was failing) — proven to fail on the pre-fix stubs.
+
 ## [2.11.1] — 2026-07-13
 
 **Laravel 13 support.** Widened the framework constraint to

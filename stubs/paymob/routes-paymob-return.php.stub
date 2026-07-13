@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\PaymobReturnController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN Paymob RETURN (browser redirect) route published by
  * `php artisan payments:install --gateway=paymob --stubs`.
@@ -13,6 +10,6 @@ use Illuminate\Support\Facades\Route;
  * Note: Paymob's POST callback (/payments/webhook/paymob) stays authoritative for
  * payment status — this GET route is UX only.
  */
-Route::get('payments/return/paymob', PaymobReturnController::class)
+\Illuminate\Support\Facades\Route::get('payments/return/paymob', \App\Http\Controllers\Payments\PaymobReturnController::class)
     ->middleware('web')
     ->name('payments.return.paymob');

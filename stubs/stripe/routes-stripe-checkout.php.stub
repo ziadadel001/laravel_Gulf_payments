@@ -1,6 +1,3 @@
-use App\Http\Controllers\Payments\CheckoutController;
-use Illuminate\Support\Facades\Route;
-
 /*
  * OPT-IN checkout (payment-initiation) route published by
  * `php artisan payments:install` (opt-in stubs).
@@ -11,6 +8,6 @@ use Illuminate\Support\Facades\Route;
  * money-safety note). Keep it behind auth so only the order's owner can start
  * payment, and adjust the URI / middleware / binding to taste.
  */
-Route::post('payments/checkout/{order}', CheckoutController::class)
+\Illuminate\Support\Facades\Route::post('payments/checkout/{order}', \App\Http\Controllers\Payments\CheckoutController::class)
     ->middleware(['web', 'auth'])
     ->name('payments.checkout');
