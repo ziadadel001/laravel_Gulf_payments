@@ -17,6 +17,7 @@ use Gulf\Payments\Console\Commands\WebhookListenCommand;
 use Gulf\Payments\Contracts\Metrics;
 use Gulf\Payments\Contracts\PaymentRepository;
 use Gulf\Payments\Diagnostics\DoctorRuleRegistry;
+use Gulf\Payments\Events\PaymentProcessing;
 use Gulf\Payments\Exceptions\PaymentException;
 use Gulf\Payments\Facades\Payment;
 use Gulf\Payments\Facades\Payments;
@@ -34,6 +35,8 @@ use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahInstaller;
 use Gulf\Payments\Gateways\MyFatoorah\MyFatoorahServiceProvider;
 use Gulf\Payments\Gateways\Paymob\PaymobInstaller;
 use Gulf\Payments\Gateways\Paymob\PaymobServiceProvider;
+use Gulf\Payments\Gateways\PayPal\PayPalInstaller;
+use Gulf\Payments\Gateways\PayPal\PayPalServiceProvider;
 use Gulf\Payments\Gateways\PayTabs\PayTabsInstaller;
 use Gulf\Payments\Gateways\PayTabs\PayTabsServiceProvider;
 use Gulf\Payments\Gateways\Stripe\StripeInstaller;
@@ -46,6 +49,7 @@ use Gulf\Payments\Gateways\Tap\TapInstaller;
 use Gulf\Payments\Gateways\Tap\TapServiceProvider;
 use Gulf\Payments\Installer\Console\InstallCommand;
 use Gulf\Payments\Installer\GatewayInstallerRegistry;
+use Gulf\Payments\Listeners\AuthorizeApprovedOrder;
 use Gulf\Payments\Repositories\EloquentPaymentRepository;
 use Gulf\Payments\State\PaymentStateMachine;
 use Gulf\Payments\State\PaymentTransitioner;
@@ -59,6 +63,7 @@ use Gulf\Payments\Support\SchemaFeatures;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Foundation\AliasLoader;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\ServiceProvider;
 
 /**
@@ -124,6 +129,16 @@ class PaymentsServiceProvider extends ServiceProvider
         // strategy name → implementation). Must precede validateConfiguration() so
         // capability checks can resolve them.
         $this->registerFlows();
+
+        // The post-approval merchant-authorise reactor (the webhook-driven capture/authorize
+        // seam). Registered here in the CORE provider — the one-time move mandated verbatim by
+        // the ratified Tamara design for the SECOND SupportsOrderAuthorization adopter (PayPal,
+        // v2.11.0): "a SECOND such gateway would MOVE this registration to the core provider
+        // rather than add a second Event::listen". Behaviorally INERT for every gateway without
+        // auto_authorise — the listener's dispatch-time shouldQueue() gate is a cheap config
+        // read that returns false (zero container resolution, zero queue pushes) for a driver
+        // that is not a SupportsOrderAuthorization with the flag on. ONE Event::listen, ever.
+        Event::listen(PaymentProcessing::class, AuthorizeApprovedOrder::class);
 
         // Webhook ingress route (POST {prefix}/{gateway}) — only when enabled.
         if ((bool) $this->app->make(ConfigRepository::class)->get('payments.webhooks.enabled', true)) {
@@ -346,6 +361,18 @@ class PaymentsServiceProvider extends ServiceProvider
         if ($this->app->make(ConfigRepository::class)->get('payments.gateways.fawry') !== null) {
             $this->app->register(FawryServiceProvider::class);
         }
+
+        // v2.11.0 (PayPal): the standalone PayPal provider (its own config VO + OAuth token
+        // provider + asymmetric webhook verifier + parser/mapper/driver bindings), registered
+        // ONLY when the additive paypal gateway block is present — mirroring the Stripe/Paymob/
+        // MyFatoorah/Tabby/Tamara/Tap/PayTabs/APS/Fawry guards exactly, so a Stripe-only (or any
+        // non-PayPal) install is byte-identical. The post-approval merchant-authorise reactor
+        // (Event::listen(PaymentProcessing → AuthorizeApprovedOrder)) is NOT registered here — it
+        // lives ONCE in the CORE provider's boot() (the pre-pinned relocation for the SECOND
+        // SupportsOrderAuthorization adopter), and PayPalServiceProvider::boot() is empty.
+        if ($this->app->make(ConfigRepository::class)->get('payments.gateways.paypal') !== null) {
+            $this->app->register(PayPalServiceProvider::class);
+        }
     }
 
     /**
@@ -413,6 +440,13 @@ class PaymentsServiceProvider extends ServiceProvider
             // return-route setup notes before the commented gateway block is uncommented (no
             // runtime driver dependency).
             $registry->register($app->make(FawryInstaller::class));
+
+            // v2.11.0 (PayPal): registered UNCONDITIONALLY for the same reason —
+            // `payments:install --gateway=paypal` writes the PAYPAL_* env keys + prints the
+            // OAuth-credential / webhook-subscription-id / queue-worker / reconcile / sandbox-vs-
+            // live-host / currency-allow-list / return-route setup notes before the commented
+            // gateway block is uncommented (no runtime driver dependency).
+            $registry->register($app->make(PayPalInstaller::class));
 
             return $registry;
         });

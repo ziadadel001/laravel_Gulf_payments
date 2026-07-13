@@ -625,6 +625,42 @@ return [
         //     ],
         // ],
 
+        // PayPal (global) — the package's 10th and FINAL driver: hosted approve-redirect on
+        // Orders v2 (create → approve link → return/webhook → capture), real auth-then-capture,
+        // refunds, native PayPal-Request-Id idempotency, and the package's FIRST asymmetric
+        // (RSA/certificate) webhook verify + FIRST OAuth token credential. Uses the
+        // `hosted_checkout` flow (and `authorize_capture`). An approved PayPal order is NEVER
+        // captured by PayPal on its own — the package reacts to the order-approved confirmation
+        // by capturing (or authorizing, per the order intent) from a QUEUED reactor, so a queue
+        // worker is required. Environment IS the host: sandbox api-m.sandbox.paypal.com (the
+        // default) vs production api-m.paypal.com — set PAYPAL_BASE_URL consciously for live.
+        // Shipped COMMENTED like the tabby/tamara/tap/paytabs/aps/fawry blocks; uncomment + set
+        // the env to enable.
+        // 'paypal' => [
+        //     'driver' => \Gulf\Payments\Gateways\PayPal\PayPalGateway::class,
+        //     'client_id' => env('PAYPAL_CLIENT_ID'),          // OAuth2 client_credentials pair —
+        //     'client_secret' => env('PAYPAL_CLIENT_SECRET'),  // exchanged for a cached ~9h Bearer token
+        //     // The webhook SUBSCRIPTION id (Developer Dashboard → Webhooks). The verify anchor for
+        //     // BOTH verification paths — the webhook ingress fails CLOSED without it.
+        //     'webhook_id' => env('PAYPAL_WEBHOOK_ID'),
+        //     'base_url' => env('PAYPAL_BASE_URL', 'https://api-m.sandbox.paypal.com'),
+        //     'currencies' => ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'], // config DATA, fast-fail pre-HTTP
+        //     // THE APPROVE→CAPTURE SEAM: when true (the default) the package reacts to the
+        //     // order-approved confirmation by calling POST /orders/{id}/capture (or /authorize,
+        //     // per the order intent) from the queued reactor. Set false ONLY if you capture
+        //     // manually — an approved order is NEVER captured by PayPal on its own.
+        //     'auto_authorise' => env('PAYPAL_AUTO_AUTHORISE', true),
+        //     'timeout' => env('PAYPAL_TIMEOUT', 30),
+        //     'defaults' => [
+        //         'brand_name' => env('PAYPAL_BRAND_NAME'),    // shown on the PayPal approval page
+        //         'locale' => 'en-US',
+        //         'user_action' => 'PAY_NOW',                  // approval-page button verb
+        //         'shipping_preference' => 'NO_SHIPPING',      // digital-goods default; override for physical
+        //         'description' => 'Order payment',
+        //         'note_to_payer' => null,                     // default refund note
+        //     ],
+        // ],
+
     ],
 
     /*

@@ -1,0 +1,49 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Payments;
+
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+/**
+ * OPT-IN PayPal RETURN (browser redirect) controller published by
+ * `php artisan payments:install --gateway=paypal --stubs`.
+ *
+ * PayPal's server-to-server webhooks (POST /payments/webhook/paypal) are the AUTHORITATIVE
+ * source of payment status; this browser return (PayPal's redirect back to your `returnUrl`
+ * after the buyer approves) is a belt-and-braces confirmation that collapses onto the same
+ * dedupe slot.
+ *
+ * ── Why a forwarding stub? ─────────────────────────────────────────────────────
+ * PayPal redirects the browser back to your `returnUrl` with `?token={order-id}&PayerID={payer}`.
+ * The package's own return ingress is a GET route (GET /payments/webhook/paypal/return), so this
+ * controller bridges the two: it forwards every returned field VERBATIM as a query string to that
+ * package route, where parseReturn() reads the `token` (the order id) and performs a SERVER-SIDE
+ * `GET /v2/checkout/orders/{token}` to confirm the order's real status.
+ *
+ * THE RETURN IS UNSIGNED — PayPal does not sign the redirect, so the server-side order GET IS the
+ * integrity check (the token IS the order id). `PayerID` is advisory and is NEVER trusted.
+ *
+ * $request->all() captures the query string PayPal sends; forward it untouched — parseReturn()
+ * confirms server-side, so this controller must NOT filter or rename fields.
+ *
+ * The route is deliberately CSRF-exempt (a cross-site return carries no CSRF token) — see
+ * routes-paypal-return.php.stub.
+ *
+ * Delete this file (and the route fragment) if you point PayPal's `returnUrl` at your own page
+ * (which must forward at least `token` to the package GET return route).
+ */
+final class PayPalReturnController
+{
+    public function __invoke(Request $request): RedirectResponse
+    {
+        $prefix = trim((string) config('payments.webhooks.prefix', 'payments/webhook'), '/');
+
+        // Forward every returned field verbatim to the package's GET return route.
+        return redirect()->to(
+            url($prefix.'/paypal/return').'?'.http_build_query($request->all())
+        );
+    }
+}

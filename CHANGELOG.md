@@ -5,6 +5,75 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.0] — 2026-07-13
+
+**PayPal — the package's TENTH and FINAL gateway** (global — Orders v2 hosted approve-redirect).
+Both the `hosted_checkout` AND `authorize_capture` flows light up **config-only**. It is the
+package's FIRST truly global driver, its FIRST OAuth Bearer credential, and its FIRST asymmetric
+(RSA/certificate) webhook verify. The frozen `GatewayDriver` contract, `RedirectAction`,
+`ActionType`, `NormalizedEvent`, `PaymentStateMachine`, `PaymentTransitioner`, and the
+`WebhookController` ingress are all **byte-identical**; **zero new Composer dependencies** (the
+driver rides `Concerns\SendsHttpRequests` + `ext-openssl` + core `crc32()`, no SDK). A non-PayPal
+install never loads a line of PayPal.
+
+### Changed — the ONE shared-code change (pre-pinned)
+
+- **The merchant-authorise reactor registration MOVED to the core provider.**
+  `Event::listen(PaymentProcessing::class, AuthorizeApprovedOrder::class)` relocated from
+  `TamaraServiceProvider::boot()` into `PaymentsServiceProvider::boot()` — the one-time move the
+  ratified Tamara design mandated verbatim for the SECOND `SupportsOrderAuthorization` adopter
+  (PayPal). `TamaraServiceProvider` no longer has a `boot()`. Behaviorally **INERT** for every
+  gateway without `auto_authorise` (the listener's dispatch-time `shouldQueue()` gate is a cheap
+  config read that returns false — zero container resolution, zero queue pushes). ONE
+  `Event::listen`, ever; the listener class itself is UNTOUCHED. (Done before this build.)
+
+### Added — the PayPal driver (`src/Gateways/PayPal/`)
+
+- **`PayPalGateway`** (`extends AbstractGateway implements SupportsReturnConfirmation,
+  SupportsOrderAuthorization`) — hosted approve-redirect on Orders v2: `createCheckoutSession`
+  (`intent: CAPTURE`) / `authorize` (`intent: AUTHORIZE`) → the `approve` link redirect;
+  `authorizeOrder()` = the intent-branched post-approval merchant COMMAND fired by the queued
+  reactor (a PURE outbound capture/authorize, **no ledger write** — the webhook is the sole
+  applier); `capture` (intent-branched, partial via the authorization, a REQUIRED follow-up GET for
+  the CUMULATIVE); `void` (uncaptured holds; a CAPTURE-intent order → a distinct non-retryable
+  decline); `refund` (resolves the capture id; returns the INCREMENT); `retrieve`; and the
+  retrieve-confirmed `parseReturn` (the return is UNSIGNED — the server-side order GET IS the
+  integrity check; `PayerID` is never trusted). Single-axis order-id ledger (`alternateReferences =
+  []`); major-unit decimal-string amounts (HUF/TWD excluded by default — the zero-decimal trap
+  fails LOUD, never silently rounds). `sendAuthed()` attaches the OAuth Bearer and retries ONCE on
+  a 401.
+- **`PayPalTokenProvider`** (foundation, shipped v2.11.0) — the package's FIRST OAuth Bearer
+  credential, mirroring `PaymobAuthTokenProvider`: an app-cache-stored token under a credential-and-
+  host-scoped key with a DYNAMIC TTL = `max(60, expires_in − 300)`, and `forget()` eviction.
+- **`PayPalWebhookVerifier`** (foundation) — the FIRST asymmetric verify: offline CRC32 +
+  `SHA256withRSA` against the **host-pinned** (`*.paypal.com`, the SSRF gate) per-URL-cached cert is
+  PRIMARY, with the authenticated `POST /v1/notifications/verify-webhook-signature` as the automatic
+  FALLBACK. Fails CLOSED on an empty `webhook_id` / header-less delivery / non-`SUCCESS`; a
+  transport/5xx propagates as `GatewayUnavailableException` (never fail-open).
+- **`PayPalWebhookParser`** — the single normalize owner (`fromOrder`) over a RETRIEVED order, plus
+  `resolveOrderId` (webhook = signal, order = truth). `amountCaptured` = the cumulative captured
+  total; `amountRefunded` = the cumulative refunded total when `refunds[]` is exposed, else **null**
+  (the Tap-F1 overlay-safe posture). Fixed-sentinel eventId so the return and the webhook collapse
+  onto ONE dedupe slot. `NativeEventDedup` disclaimed (the return has no event id).
+- **`PayPalStatusMapper`** (foundation) — the COMPOSITE `fromOrder` mapper (intent + order status +
+  nested captures/authorizations/refunds); `CreateIntent` disclaimed; loud `UnmappedGatewayStatus`.
+- **`PayPalErrorMapper`** (foundation) — `{name, details[].issue, debug_id}` → the package exception
+  hierarchy, with the PayPal `debug_id` threaded into every context.
+- **`PayPalServiceProvider`** — standalone, config-gated (registered only when `gateways.paypal`
+  is present); binds the token provider + verifier off the app cache; **EMPTY `boot()`** (the
+  reactor lives in the core provider).
+- **`PayPalInstaller`** + `stubs/paypal/{PayPalReturnController,routes-paypal-return}.php.stub` —
+  `payments:install --gateway=paypal` writes the four `PAYPAL_*` env keys and prints the OAuth /
+  webhook-subscription-id / queue-worker / reconcile / sandbox-vs-live / currency / return-route
+  setup notes; the opt-in `--stubs` publishes the return-forwarding controller + route.
+
+### Wiring
+
+- `config/payments.php`: a commented `gateways.paypal` block (client_id/secret/webhook_id, sandbox-
+  default base_url, the currency allow-list, `auto_authorise` default TRUE, `defaults`).
+- `PaymentsServiceProvider`: the tenth config-gated provider guard + the unconditional
+  `PayPalInstaller` registration.
+
 ## [2.10.0] — 2026-07-13
 
 **Fawry / FawryPay — the package's NINTH gateway** (Egypt — hosted card page + mobile wallets + the

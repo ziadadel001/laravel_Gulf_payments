@@ -4,10 +4,7 @@ declare(strict_types=1);
 
 namespace Gulf\Payments\Gateways\Tamara;
 
-use Gulf\Payments\Events\PaymentProcessing;
-use Gulf\Payments\Listeners\AuthorizeApprovedOrder;
 use Illuminate\Contracts\Foundation\Application;
-use Illuminate\Support\Facades\Event;
 use Illuminate\Support\ServiceProvider;
 
 /**
@@ -25,15 +22,16 @@ use Illuminate\Support\ServiceProvider;
  * `Authorization: Bearer {apiToken}` + base URL + timeout in its own http() override
  * (single-scheme auth, so no token provider is needed).
  *
- * ── The ONE structural addition vs the other gateway providers (design §3.2) ──
- * boot() registers the package's FIRST self-listener — the config-gated, post-commit,
- * queued authorise reactor Listeners\AuthorizeApprovedOrder on the EXISTING
- * PaymentProcessing event. Because THIS provider only loads when the tamara config
- * block exists, a non-Tamara install registers NOTHING and stays byte-identical; the
- * listener self-gates per-gateway via shouldQueue()'s auto_authorise read + an
- * instanceof check, so any future SupportsOrderAuthorization driver reuses it unchanged
- * (a SECOND such gateway would MOVE this registration to the core provider rather than
- * add a second Event::listen).
+ * ── The authorise-reactor registration MOVED to the core provider (design §3.2) ──
+ * Tamara was the package's FIRST SupportsOrderAuthorization gateway, so it originally
+ * registered the post-commit queued authorise reactor
+ * Listeners\AuthorizeApprovedOrder (on the EXISTING PaymentProcessing event) in its own
+ * boot(). As that design pinned, the SECOND such gateway (PayPal, v2.11.0) triggered the
+ * one-time MOVE of that single Event::listen into PaymentsServiceProvider::boot() —
+ * rather than add a second Event::listen and risk double invocation. The listener still
+ * self-gates per-gateway via shouldQueue()'s auto_authorise read + an instanceof
+ * SupportsOrderAuthorization check, so it is inert for every non-adopting gateway. This
+ * provider therefore has NO boot() — it is a pure binding provider like the other nine.
  */
 final class TamaraServiceProvider extends ServiceProvider
 {
@@ -91,16 +89,5 @@ final class TamaraServiceProvider extends ServiceProvider
                 $app->make(TamaraWebhookParser::class),
             );
         });
-    }
-
-    public function boot(): void
-    {
-        // The package's FIRST self-listener — the webhook-driven merchant-authorise
-        // reactor (design §3.2). Sanctioned HERE because this provider only loads when
-        // the tamara config block exists (the PaymentsServiceProvider guard), so a
-        // Stripe/Paymob/MyFatoorah/Tabby-only install registers NOTHING and stays
-        // byte-identical. The listener self-gates per-gateway via shouldQueue()'s
-        // auto_authorise read + an instanceof SupportsOrderAuthorization check.
-        Event::listen(PaymentProcessing::class, AuthorizeApprovedOrder::class);
     }
 }

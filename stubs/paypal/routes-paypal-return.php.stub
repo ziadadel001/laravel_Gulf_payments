@@ -1,0 +1,22 @@
+use App\Http\Controllers\Payments\PayPalReturnController;
+use Illuminate\Support\Facades\Route;
+
+/*
+ * OPT-IN PayPal RETURN (browser redirect) route published by
+ * `php artisan payments:install --gateway=paypal --stubs`.
+ *
+ * PayPal redirects the customer's browser back to your `returnUrl` after they approve the order,
+ * carrying `?token={order-id}&PayerID={payer}`. Point your PayPal experience_context return URL at
+ * THIS URI. The controller forwards every returned field verbatim to the package's own
+ * GET /payments/webhook/paypal/return route (enable config('payments.webhooks.return_url_enabled')),
+ * where parseReturn() performs a SERVER-SIDE GET /v2/checkout/orders/{token} (the return is UNSIGNED
+ * — the retrieve IS the integrity check; the token IS the order id) and normalizes it.
+ *
+ * The route matches BOTH GET and POST (PayPal's documented return is a GET querystring) and uses the
+ * `api` middleware group so it is CSRF-EXEMPT — a cross-site return carries no CSRF token, and this
+ * is a stateless redirect forwarder. The package's POST /payments/webhook/paypal webhooks stay
+ * AUTHORITATIVE for payment status; this return is a belt-and-braces confirmation.
+ */
+Route::match(['get', 'post'], 'payments/return/paypal', PayPalReturnController::class)
+    ->middleware('api')
+    ->name('payments.return.paypal');

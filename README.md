@@ -28,9 +28,9 @@ zero extra queries. Stripe is gateway #1, **Paymob (Egypt / MENA)** is #2,
 **Tamara (BNPL — KSA / UAE / Bahrain / Kuwait / Oman)** is #5, **Tap (KNET / mada /
 GCC cards / Apple Pay)** is #6, **PayTabs (mada / cards — KSA / UAE / Egypt / GCC)**
 is #7, **Amazon Payment Services (APS / ex-PayFort — cards / mada, Egypt / UAE /
-KSA / GCC)** is #8, and **Fawry / FawryPay (Egypt — cards / wallets / PayAtFawry
-cash)** is #9 — the proof the config-driven architecture generalizes (see
-[Gateways](#gateways)).
+KSA / GCC)** is #8, **Fawry / FawryPay (Egypt — cards / wallets / PayAtFawry
+cash)** is #9, and **PayPal (global — Orders v2 hosted approve-redirect)** is #10 —
+the proof the config-driven architecture generalizes (see [Gateways](#gateways)).
 
 ## Zero-code Stripe in 5 minutes
 
@@ -1177,7 +1177,7 @@ Payments::registerFlow('my_strategy', App\Payments\MyFlow::class);
 
 ## Gateways
 
-Nine real drivers ship today; each is one driver class + one config block. Adding a
+Ten real drivers ship today; each is one driver class + one config block. Adding a
 gateway never touches the frozen `GatewayDriver` contract.
 
 | Gateway | Regions | Initiation | Follow-up ops | Confirmation | Guide |
@@ -1191,6 +1191,7 @@ gateway never touches the frozen `GatewayDriver` contract.
 | **PayTabs** | KSA / UAE / Egypt / Oman / Jordan / Global | `hosted_checkout` **and** `authorize_capture` (mada / cards / KNET → hosted-page redirect; real card 3DS) | capture (full + partial) / void / refund (full + partial) — one endpoint, switching `tran_type` | Webhook — raw-body HMAC-SHA256 (authoritative) **+** signed, retrieve-confirmed browser return | [`docs/gateways/paytabs.md`](docs/gateways/paytabs.md) |
 | **Amazon Payment Services** (ex-PayFort) | Egypt / UAE / KSA / Jordan / GCC | `hosted_checkout` **and** `authorize_capture` (cards / mada / Apple Pay / KNET → **form-POST** redirect via `payments::post-redirect`; real card 3DS) | capture (full + partial) / void (full-only) / refund (full + partial) | Webhook — two-phrase SHA (authoritative) **+** signed browser return | [`docs/gateways/aps.md`](docs/gateways/aps.md) |
 | **Fawry / FawryPay** | Egypt | `hosted_checkout` **and** `authorize_capture` (the **PayAtFawry** reference-code cash model → **no redirect**, row sits `processing` for days; cards → **form-POST** redirect via `payments::post-redirect`; wallets; real card 3DS) | capture (full + partial) / void (**routed**: unpaid reference or card hold) / refund (full + partial) | Webhook — **plain secret-suffixed SHA-256** (NOT HMAC; authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/fawry.md`](docs/gateways/fawry.md) |
+| **PayPal** | Global | `hosted_checkout` **and** `authorize_capture` (Orders v2 → **`approve`-link redirect**; `order_approved` → a **webhook-driven capture/authorize** reactor; PayPal SCA folded in) | capture (full + partial, via the authorization) / void (uncaptured holds) / refund (full + partial) | Webhook — **asymmetric RSA/certificate** (offline CRC32 + `SHA256withRSA`, `verify-webhook-signature` fallback; authoritative) **+** retrieve-confirmed browser return | [`docs/gateways/paypal.md`](docs/gateways/paypal.md) |
 
 ### Install one gateway, several, or all — and what each needs
 
@@ -1233,6 +1234,7 @@ pure HTTP (**zero** extra Composer dependencies). `payments:install` seeds these
 | **PayTabs** | none | `PAYTABS_PROFILE_ID`, `PAYTABS_SERVER_KEY`, `PAYTABS_CLIENT_KEY` (optional), `PAYTABS_BASE_URL` (region host — **required**, no default) | publish the opt-in return stub (`--stubs`) + enable `return_url_enabled` for the browser return |
 | **Amazon Payment Services** (ex-PayFort) | none | `APS_ACCESS_CODE`, `APS_MERCHANT_IDENTIFIER`, `APS_SHA_REQUEST_PHRASE`, `APS_SHA_RESPONSE_PHRASE`, `APS_SHA_TYPE` (sha256), `APS_TEST_MODE`, `APS_DEFAULT_CUSTOMER_EMAIL` | render `payments::post-redirect` at the checkout touchpoint (form-POST); publish the opt-in return stub (`--stubs`) for the browser return |
 | **Fawry / FawryPay** | none | `FAWRY_MERCHANT_CODE`, `FAWRY_SECURE_KEY`, `FAWRY_BASE_URL` (staging default; prod requires the explicit host) | schedule `ReconcilePendingPayments` (the PayAtFawry `processing` reference sits for days); render `payments::post-redirect` for the CARD form-POST; publish the opt-in return stub (`--stubs`) for the browser return |
+| **PayPal** | none | `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` (OAuth pair — exchanged for a cached Bearer token), `PAYPAL_WEBHOOK_ID` (the verify anchor; ingress fails closed without it), `PAYPAL_BASE_URL` (sandbox default; set the live host to go live), `PAYPAL_AUTO_AUTHORISE` (default **on**) | **a running queue worker** (`php artisan queue:work`) — the approve→capture step is a queued reactor — **and the scheduler** (reconcile); publish the opt-in return stub (`--stubs`) + enable `return_url_enabled` for the browser return |
 
 Test vs live is selected by the **key prefix** (`sk_test_`/`sk_live_`), the per-gateway
 `*_BASE_URL`, or APS's `APS_TEST_MODE` host pair — there is no separate test-mode flag for
@@ -1625,6 +1627,56 @@ Amounts are **major-unit 2dp EGP strings**; the ledger is **single-axis** (keyed
 the plain-SHA signature (with the three traps and the worked example), the routed void, the
 capture-cumulative / refund-increment asymmetry, and the zero-code tiers are in
 [`docs/gateways/fawry.md`](docs/gateways/fawry.md).
+
+### PayPal (global — Orders v2 hosted approve-redirect)
+
+PayPal is the package's **tenth and final** real gateway (v2.11.0) — the first truly **global**
+driver. Like the other regional drivers it is **additive and zero-new-dependency** (the OAuth
+mint, the business calls, and the RSA webhook verify ride the shared HTTP seam + `ext-openssl` +
+core `crc32()`, no SDK), so the Stripe path stays byte-identical — and it needed **only one
+shared-code change**: the pre-pinned, one-time move of the merchant-authorise reactor's
+`Event::listen` from `TamaraServiceProvider::boot()` into the core provider (mandated by the
+Tamara design for the SECOND `SupportsOrderAuthorization` adopter; behaviorally inert for every
+other gateway).
+
+```bash
+php artisan payments:install --gateway=paypal   # writes the PAYPAL_* env keys + setup notes
+```
+
+```php
+// config/payments.php — uncomment the shipped gateways.paypal block, then:
+'flows' => [
+    'pay_link_paypal' => ['gateway' => 'paypal', 'strategy' => 'hosted_checkout', 'params' => ['mode' => 'payment']],
+    'pay_auth_paypal' => ['gateway' => 'paypal', 'strategy' => 'authorize_capture', 'params' => ['capture' => 'manual']],
+],
+```
+
+```php
+$pending = Payments::flow('pay_link_paypal')->charge(Money::of('100.00', 'USD'))->returnUrl($url)->execute();
+
+return redirect()->away($pending->redirectUrl());   // the PayPal `approve` link
+```
+
+**The two firsts:** PayPal is the package's first **OAuth Bearer** credential — a `client_id`/
+`secret` pair exchanged for a cached, short-lived token (`PayPalTokenProvider`, mirroring Paymob),
+with a single 401-refresh-retry on every call — and its first **asymmetric webhook verify**: there
+is no shared secret, so `PayPalWebhookVerifier` self-verifies **offline** (CRC32 of the raw body +
+`SHA256withRSA` against the cert at the **host-pinned** `PAYPAL-CERT-URL`, cached per-URL) and
+falls back to the authenticated `POST /v1/notifications/verify-webhook-signature` when it cannot
+produce a confident local verdict. The webhook ingress fails **CLOSED** without `PAYPAL_WEBHOOK_ID`
+(the anti-replay anchor of both paths). **The defining lifecycle:** an approved PayPal order is
+**never captured by PayPal on its own** — the package reacts to `order_approved` (Processing) by
+calling `POST /orders/{id}/capture` (or `/authorize`, per the order intent) from a **queued
+reactor** (a PURE outbound command, no ledger write — the later webhook is the sole applier), so a
+**queue worker is required**. The ledger is **single-axis** (keyed on the order id, never re-keyed;
+`alternateReferences = []`); amounts are **major-unit decimal strings** (HUF/TWD excluded by
+default — PayPal treats them as zero-decimal, and the driver refuses to silently round);
+`capture()` returns the **cumulative** captured total while `refund()` returns the **increment**.
+`ThreeDSecure` is honestly **true** (PayPal's own SCA); `CreateIntent`, `OffSession`,
+`ManageCustomers` / `SetupIntent`, and `NativeEventDedup` are disclaimed **loudly**. The OAuth
+token provider, the asymmetric verify (with the host-pin + fallback), the reactor reuse, the
+single-axis order-id model, the HUF/TWD trap, and the capture/refund asymmetry are in
+[`docs/gateways/paypal.md`](docs/gateways/paypal.md).
 
 ## Architecture
 
