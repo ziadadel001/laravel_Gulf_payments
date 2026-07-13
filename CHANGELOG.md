@@ -5,6 +5,16 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.1] — 2026-07-13
+
+**Laravel 13 support.** Widened the framework constraint to
+`illuminate/support` / `illuminate/contracts` `^11.0 || ^12.0 || ^13.0` so the package installs
+alongside `laravel/framework ^13.0` (previously it capped at `^12.0` and Composer refused to
+resolve in a Laravel 13 app). No code changes — the full test suite (2018 passed / 53 skipped / 0
+failed) was verified green against `laravel/framework v13.19.0` (Testbench 11, Pest 4) as well as
+Laravel 11/12; the frozen `GatewayDriver` contract and every gateway behave identically. The
+static-analysis / dev matrix continues to target Laravel 11–12.
+
 ## [2.11.0] — 2026-07-13
 
 **PayPal — the package's TENTH and FINAL gateway** (global — Orders v2 hosted approve-redirect).

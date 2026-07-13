@@ -28,8 +28,8 @@
     ],
     "require": {
         "php": "^8.3",
-        "illuminate/support": "^11.0 || ^12.0",
-        "illuminate/contracts": "^11.0 || ^12.0",
+        "illuminate/support": "^11.0 || ^12.0 || ^13.0",
+        "illuminate/contracts": "^11.0 || ^12.0 || ^13.0",
         "brick/money": "^0.9 || ^0.10",
         "psr/log": "^3"
     },

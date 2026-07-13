@@ -167,7 +167,7 @@ v2 roadmap).
 ## Requirements
 
 - PHP `^8.3`
-- Laravel `^11.0 || ^12.0`
+- Laravel `^11.0 || ^12.0 || ^13.0`
 - `brick/money` (hard dependency — ISO-4217 currency precision, incl. 3-decimal
   KWD/BHD/OMR and zero-decimal JPY)
 - `stripe/stripe-php` `^16.0` — only when you use the Stripe gateway (installed on
