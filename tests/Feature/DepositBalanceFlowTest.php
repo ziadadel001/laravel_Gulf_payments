@@ -10,6 +10,7 @@ use Gulf\Payments\Events\PaymentBalanceCharged;
 use Gulf\Payments\Events\PaymentFailed;
 use Gulf\Payments\Events\PaymentSucceeded;
 use Gulf\Payments\Exceptions\GatewayConfigurationException;
+use Gulf\Payments\Exceptions\GatewayUnavailableException;
 use Gulf\Payments\Exceptions\PaymentDeclinedException;
 use Gulf\Payments\Facades\Payments;
 use Gulf\Payments\Flows\DepositBalanceFlow;
@@ -412,4 +413,122 @@ it('fires PaymentBalanceCharged but NOT PaymentSucceeded again on settle', funct
     $row = Payment::query()->where('uuid', $uuid)->first();
     expect($row->status())->toBe(PaymentStatus::Succeeded)
         ->and($row->amountCaptured()->minorUnits())->toBe(10000);
+});
+
+/**
+ * The settle-attempt idempotency keys observed on the driver (the balance charge uses a
+ * deterministic `balance:<uuid>:a<n>` key; the deposit charge uses the app key).
+ *
+ * @return list<string>
+ */
+function settleAttemptKeys(object $driver): array
+{
+    return array_values(array_map(
+        static fn (array $c): string => (string) $c['ctx']->idempotencyKey,
+        array_filter(
+            $driver->calls,
+            static fn (array $c): bool => $c['method'] === 'createIntent'
+                && str_contains((string) ($c['ctx']?->idempotencyKey ?? ''), 'balance:'),
+        ),
+    ));
+}
+
+/**
+ * The HIGH audit finding (money-safety): a TRANSIENT/timeout failure of an off-session
+ * balance charge must NOT rotate the idempotency key — a retry has to forward the SAME key
+ * so a lost-response charge (one that actually succeeded at the gateway) is DEDUPED, not
+ * charged twice. Previously settleBalance minted a fresh random key every attempt.
+ */
+it('reuses the SAME idempotency key across a transient-failure retry (no off-session double-charge)', function (): void {
+    $this->driver->program('createIntent', new GatewayResponse(
+        gatewayReference: 'pi_txn_1',
+        status: PaymentStatus::Succeeded,
+        amountCaptured: Money::of('30.00', 'USD'),
+        raw: ['prog' => true, 'payment_method' => 'pm_txn_1'],
+    ));
+
+    $uuid = Payments::flow('deposit_balance')
+        ->deposit(Money::of('30.00', 'USD'))
+        ->balance(Money::of('70.00', 'USD'))
+        ->idempotencyKey('dep-txn-1')
+        ->execute()->payment()->uuid();
+
+    // Settle attempt #1 fails transiently (the lost-response class — RETRYABLE, same key).
+    $this->driver->program('createIntent', function (): void {
+        throw GatewayUnavailableException::for('prog', 'connection_error');
+    });
+    try {
+        $this->app->make(PaymentManager::class)->settleBalance($uuid);
+    } catch (GatewayUnavailableException) {
+        // expected — the row stays retryable
+    }
+
+    $row = Payment::query()->where('uuid', $uuid)->first();
+    // Balance still owed; NO Failed child recorded on the transient path (so the key does not rotate).
+    expect($row->balanceDue()?->minorUnits())->toBe(7000)
+        ->and(Payment::query()->where('parent_id', $row->id())->count())->toBe(0);
+
+    // Settle attempt #2 succeeds (as if the timed-out charge is now confirmed).
+    $this->driver->program('createIntent', new GatewayResponse(
+        gatewayReference: 'pi_txn_1',
+        status: PaymentStatus::Succeeded,
+        amountCaptured: Money::of('70.00', 'USD'),
+        raw: ['prog' => true],
+    ));
+    $this->app->make(PaymentManager::class)->settleBalance($uuid);
+
+    // Both settle attempts carried the IDENTICAL deterministic key → the gateway would dedupe
+    // a lost-response charge instead of double-charging the saved card.
+    $keys = settleAttemptKeys($this->driver);
+    expect($keys)->toHaveCount(2)
+        ->and($keys[0])->toBe($keys[1])
+        ->and($keys[0])->toContain(':a0');
+});
+
+/**
+ * The complementary invariant: a genuine DECLINE must still ROTATE the key (a distinct
+ * gateway request that is not the cached decline, and a distinct Failed-child row key).
+ */
+it('rotates the idempotency key on a genuine decline', function (): void {
+    $this->driver->program('createIntent', new GatewayResponse(
+        gatewayReference: 'pi_rot_1',
+        status: PaymentStatus::Succeeded,
+        amountCaptured: Money::of('30.00', 'USD'),
+        raw: ['prog' => true, 'payment_method' => 'pm_rot_1'],
+    ));
+
+    $uuid = Payments::flow('deposit_balance')
+        ->deposit(Money::of('30.00', 'USD'))
+        ->balance(Money::of('70.00', 'USD'))
+        ->idempotencyKey('dep-rot-1')
+        ->execute()->payment()->uuid();
+
+    // Settle attempt #1 hard-declines → records a Failed child (rotation counter advances).
+    $this->driver->program('createIntent', function (): void {
+        throw new PaymentDeclinedException('Your card was declined.', declineCode: 'card_declined');
+    });
+    try {
+        $this->app->make(PaymentManager::class)->settleBalance($uuid);
+    } catch (PaymentDeclinedException) {
+        // expected
+    }
+
+    $row = Payment::query()->where('uuid', $uuid)->first();
+    expect(Payment::query()->where('parent_id', $row->id())->where('status', PaymentStatus::Failed->value)->count())->toBe(1);
+
+    // Settle attempt #2 succeeds.
+    $this->driver->program('createIntent', new GatewayResponse(
+        gatewayReference: 'pi_rot_1',
+        status: PaymentStatus::Succeeded,
+        amountCaptured: Money::of('70.00', 'USD'),
+        raw: ['prog' => true],
+    ));
+    $this->app->make(PaymentManager::class)->settleBalance($uuid);
+
+    // The two settle attempts used DIFFERENT keys (a0 then a1) — the decline rotates it.
+    $keys = settleAttemptKeys($this->driver);
+    expect($keys)->toHaveCount(2)
+        ->and($keys[0])->not->toBe($keys[1])
+        ->and($keys[0])->toContain(':a0')
+        ->and($keys[1])->toContain(':a1');
 });

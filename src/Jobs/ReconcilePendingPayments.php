@@ -119,9 +119,20 @@ final class ReconcilePendingPayments implements ShouldQueue
                         return;
                     }
 
+                    // Whether the poll actually MOVES the status. A same-state poll (the gateway
+                    // still reports the status the row already holds — a genuinely still-pending
+                    // intent) is applied deliberately: it re-emits the lifecycle event so a
+                    // webhook-driven authorise reactor (SupportsOrderAuthorization — Tamara /
+                    // PayPal) re-fires for a row stuck at Processing/approved (the emergent
+                    // backstop, TamaraReconcileTest). But it is NOT a repair.
+                    $statusChanged = $status !== $payment->status();
+
                     $advanced = $transitioner->applyEvent($payment, $this->toEvent($payment, $response, $status));
 
-                    if ($advanced) {
+                    // Count + signal a REPAIR only when the status truly advanced — gating the
+                    // repaired metric + ReconcileRepaired on $statusChanged fixes the false-repair
+                    // inflation from a same-state re-apply while keeping the reactor re-trigger.
+                    if ($advanced && $statusChanged) {
                         $repaired++;
                         // Mirror the transitioner's locked dispatch rule: after commit.
                         DB::afterCommit(fn () => $events->dispatch(new ReconcileRepaired($payment)));

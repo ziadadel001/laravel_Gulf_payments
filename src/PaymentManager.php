@@ -766,11 +766,21 @@ class PaymentManager
         $savedPm = $record->savedPaymentMethod();
         $customerRef = $record->customerReference();
 
-        // A fresh, per-attempt idempotency key: a balance charge may be retried
-        // after a decline, and each attempt must be a distinct request to the
-        // gateway (reusing the key returns the cached declined result) and must not
-        // collide with a prior failed-attempt row on the single-column unique.
-        $attemptKey = $this->gateways->effectiveIdempotencyKey(null, $record->tenantId());
+        // DETERMINISTIC per-attempt idempotency key (mirrors chargeSubscription's
+        // sub:<uuid>:p<period>:r<retry> discipline): the key rotates ONLY on a genuine
+        // decline and is REUSED across a transient/timeout retry, so a lost-response
+        // failure — the charge that actually SUCCEEDED at the gateway but whose response
+        // never arrived — is DEDUPED on retry instead of double-charging the saved card.
+        // The rotation counter is the number of prior DECLINED attempts, each recorded as
+        // a Failed child by recordFailedBalanceCharge (never written on the transient
+        // path), so a<n> advances on a decline but is stable on a timeout. It also keeps
+        // each Failed-child row's own idempotency_key distinct on the single-column unique
+        // index (recordFailedBalanceCharge reuses this same key). balance_due is already
+        // null (claimed above); a fresh random key on the transient path was the prior bug.
+        $attemptKey = $this->gateways->effectiveIdempotencyKey(
+            'balance:'.$record->uuid().':a'.$this->failedBalanceChargeCount($record),
+            $record->tenantId(),
+        );
 
         $ctx = new FlowContext(
             amount: $balanceDue,
@@ -878,6 +888,24 @@ class PaymentManager
             ->whereNotNull('balance_due')
             ->where('balance_due', '>', 0)
             ->update(['balance_due' => null]);
+    }
+
+    /**
+     * The number of prior DECLINED balance-settlement attempts for this deposit — one
+     * Failed child row per decline (recordFailedBalanceCharge), NEVER written on the
+     * transient/timeout path. This is the rotation counter for the deterministic
+     * settlement idempotency key: it advances on a genuine decline (so the next attempt
+     * is a distinct gateway request + a distinct Failed-child key) but is STABLE across a
+     * transient retry (so a lost-response charge dedupes rather than double-charging).
+     * Works with OR without the opt-in settle_attempts column, since it counts the durable
+     * Failed children directly.
+     */
+    private function failedBalanceChargeCount(PaymentRecord $record): int
+    {
+        return $this->balanceQuery()
+            ->where('parent_id', $record->id())
+            ->where('status', PaymentStatus::Failed->value)
+            ->count();
     }
 
     /**

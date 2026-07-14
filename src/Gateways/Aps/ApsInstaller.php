@@ -111,6 +111,7 @@ final class ApsInstaller extends AbstractGatewayInstaller
         $returnRoute = $webhookRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'aps' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'aps') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set APS_ACCESS_CODE + APS_MERCHANT_IDENTIFIER + APS_SHA_REQUEST_PHRASE + '.
                 'APS_SHA_RESPONSE_PHRASE in your .env (dashboard → Merchant Management → Security Settings). '.
                 'APS authenticates PER-MESSAGE — there is NO bearer token / auth header: the access_code + '.

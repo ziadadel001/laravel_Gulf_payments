@@ -7,6 +7,8 @@ use Gulf\Payments\Data\Money;
 use Gulf\Payments\Enums\PaymentStatus;
 use Gulf\Payments\Events\PaymentBalanceCharged;
 use Gulf\Payments\Events\PaymentCanceled;
+use Gulf\Payments\Events\PaymentProcessing;
+use Gulf\Payments\Events\ReconcileRepaired;
 use Gulf\Payments\Facades\Payments;
 use Gulf\Payments\Flows\AuthorizeCaptureFlow;
 use Gulf\Payments\Flows\DepositBalanceFlow;
@@ -151,4 +153,41 @@ it('reconciles a stuck processing row to its terminal state via ReconcilePending
     $this->app->call([new ReconcilePendingPayments, 'handle']);
 
     expect($stuck->fresh()->status())->toBe(PaymentStatus::Succeeded);
+});
+
+it('does NOT count a same-state poll as a repair, but STILL re-emits the lifecycle event (the reactor backstop)', function (): void {
+    config()->set('payments.idempotency.reuse_window', 0);
+
+    // The gateway still reports the SAME non-terminal status the row already holds (a genuinely
+    // still-pending intent) — NOT a repair.
+    $this->driver->program('retrieve', new GatewayResponse(
+        gatewayReference: 'pi_still',
+        status: PaymentStatus::Processing,
+        raw: ['prog' => true],
+    ));
+
+    $row = makePaymentRow([
+        'flow' => 'pay_now',
+        'strategy' => 'payment_intent',
+        'gateway_reference' => 'pi_still',
+        'status' => PaymentStatus::Processing,
+    ]);
+
+    $repaired = 0;
+    $reProcessed = 0;
+    $this->app->make('events')->listen(ReconcileRepaired::class, function () use (&$repaired): void {
+        $repaired++;
+    });
+    $this->app->make('events')->listen(PaymentProcessing::class, function () use (&$reProcessed): void {
+        $reProcessed++;
+    });
+
+    $this->app->call([new ReconcilePendingPayments, 'handle']);
+
+    // Row unchanged and NOT counted as a repair (no false ReconcileRepaired / inflated metric) —
+    // but PaymentProcessing IS re-emitted, which is the deliberate backstop a SupportsOrderAuthorization
+    // reactor (Tamara/PayPal) relies on to re-fire the authorise/capture for a stuck approved row.
+    expect($row->fresh()->status())->toBe(PaymentStatus::Processing)
+        ->and($repaired)->toBe(0)          // NOT a false repair
+        ->and($reProcessed)->toBe(1);      // the reactor re-trigger is preserved
 });

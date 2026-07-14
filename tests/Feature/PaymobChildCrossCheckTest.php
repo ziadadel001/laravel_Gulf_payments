@@ -130,6 +130,32 @@ it('proceeds when the authoritative parent + order corroborate the signed child 
     Http::assertSent(fn ($r): bool => str_contains($r->url(), '/api/acceptance/transactions/'.PMCC_CHILD_ID));
 });
 
+it('recovers a mid-inquiry 401 by force-refreshing the legacy token and retrying the corroboration ONCE', function (): void {
+    // The gateway-level 401 → token(forceRefresh) → retry wiring (bearerGet) guards this
+    // security-critical authoritative fetch; without it an expired legacy token would make the
+    // corroboration see an empty parent/order and throw a FALSE child_parent_mismatch.
+    Http::fake([
+        // Two mints: the initial (stale) token, then the force-refreshed one after the 401.
+        '*/api/auth/tokens' => Http::sequence()
+            ->push(['token' => 'legacy-stale'], 200)
+            ->push(['token' => 'legacy-fresh'], 200),
+        // The authoritative child inquiry: 401 (expired token) then 200 (refreshed token).
+        '*/api/acceptance/transactions/*' => Http::sequence()
+            ->push(['message' => 'unauthorized'], 401)
+            ->push(paymobMatchingAuthoritative(), 200),
+    ]);
+
+    $event = makePaymobChildDriver('legacy_key')->parseWebhook(paymobChildWebhookBody(), []);
+
+    // The refreshed retry corroborated cleanly — NO false child_parent_mismatch.
+    expect($event->gatewayReference)->toBe(PMCC_PARENT_ID)
+        ->and($event->status)->toBe(PaymentStatus::Refunded);
+
+    // The retried inquiry carried the FRESH bearer token.
+    Http::assertSent(fn ($r): bool => str_contains($r->url(), '/api/acceptance/transactions/')
+        && ($r->header('Authorization')[0] ?? '') === 'Bearer legacy-fresh');
+});
+
 it('rejects a child callback whose authoritative parent does NOT match the pointer', function (): void {
     fakePaymobChildInquiry([
         'id' => (int) PMCC_CHILD_ID,

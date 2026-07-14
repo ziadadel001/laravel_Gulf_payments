@@ -21,6 +21,7 @@ use Gulf\Payments\Gateways\AbstractGateway;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 /**
  * The Tap Payments (KNET / mada / GCC cards / Benefit / Apple Pay) driver — the
@@ -317,7 +318,64 @@ final class TapGateway extends AbstractGateway implements SupportsReturnConfirma
      */
     public function parseWebhook(string $payload, array $headers): ?NormalizedEvent
     {
-        return $this->parser->fromWebhook($payload, $headers);
+        $event = $this->parser->fromWebhook($payload, $headers);
+
+        if ($event !== null) {
+            // Layer-2 corroboration for a refund webhook (the Paymob corroborateChildParent
+            // analogue). Runs PRE-transaction (WebhookController parses before the ingest
+            // DB::transaction), so the outbound read holds no lock/dedupe slot.
+            $this->corroborateRefundCharge($event);
+        }
+
+        return $event;
+    }
+
+    /**
+     * Corroborate a refund webhook's UNSIGNED `charge_id` against Tap's authoritative refund
+     * record. Tap's `hashstring` covers the refund object's OWN id (x_id, the re_…) but NOT
+     * its `charge_id`, and the parser re-keys the canonical reference to that unsigned
+     * `charge_id` and forces Refunded — so a genuinely-signed refund webhook (captured via a
+     * log/proxy/intermediary, WITHOUT the secret) could be re-pointed at an UNRELATED victim
+     * charge to flip it to Refunded. Because the refund id IS signed, fetch the authoritative
+     * refund by it (GET /v2/refunds/{re_id}) and assert its authoritative `charge_id` equals
+     * the delivered one. A mismatch is a rejection (WebhookSignatureException → ingress 400,
+     * state untouched); a transport/5xx failure propagates as GatewayUnavailableException (Tap
+     * redelivers); a Tap 4xx (unknown refund id — a forged id) is likewise a signature-class
+     * failure. Non-refund webhooks (no `charge_id`) return immediately — zero extra cost on the
+     * hot charge/authorize path; refund webhooks are rare, so the one inquiry is cheap.
+     */
+    private function corroborateRefundCharge(NormalizedEvent $event): void
+    {
+        $deliveredChargeId = $this->scalar($event->raw['charge_id'] ?? null);
+        if ($deliveredChargeId === '') {
+            return; // a normal charge/authorize webhook — nothing to corroborate
+        }
+
+        // The refund's OWN id is x_id — SIGNED (verified in the parser) — so it is safe to
+        // fetch by.
+        $refundId = $this->scalar($event->raw['id'] ?? null);
+
+        try {
+            $authoritative = $this->getDecoded('/v2/refunds/'.rawurlencode($refundId), $refundId, 'webhook_corroboration');
+        } catch (GatewayUnavailableException $e) {
+            throw $e; // transport / 5xx — Tap redelivers
+        } catch (PaymentException $e) {
+            // Not found / invalid refund id: a forged id must never 200 → ingress 400.
+            throw WebhookSignatureException::for('tap', 'refund_corroboration_failed', [], $e);
+        }
+
+        $authoritativeChargeId = $this->scalar($authoritative['charge_id'] ?? null);
+
+        if ($authoritativeChargeId === '' || $authoritativeChargeId !== $deliveredChargeId) {
+            Log::warning('payments.webhook.tap_refund_charge_mismatch', [
+                'gateway' => 'tap',
+                'refund_id' => $refundId,
+                'delivered_charge_id' => $deliveredChargeId,
+                'authoritative_charge_id' => $authoritativeChargeId,
+            ]);
+
+            throw WebhookSignatureException::for('tap', 'refund_charge_mismatch');
+        }
     }
 
     /**

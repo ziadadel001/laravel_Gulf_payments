@@ -104,6 +104,7 @@ final class TabbyInstaller extends AbstractGatewayInstaller
         $returnRoute = $webhookRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'tabby' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'tabby') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set TABBY_SECRET_KEY and TABBY_MERCHANT_CODE in your .env. The secret key '.
                 '(sk_test_... test / sk_live_... live — SAME host either way) is your Tabby dashboard API key; '.
                 'the merchant_code is issued by your Tabby account manager (there is no self-serve way to generate it).',

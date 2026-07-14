@@ -106,6 +106,7 @@ final class PayTabsInstaller extends AbstractGatewayInstaller
         $returnRoute = $webhookRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'paytabs' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'paytabs') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set PAYTABS_PROFILE_ID + PAYTABS_SERVER_KEY + PAYTABS_BASE_URL in your .env. The '.
                 'profile_id, the server_key, AND the region base_url must ALL belong to the SAME profile — '.
                 'a region mismatch surfaces as PayTabs\' opaque "(E): Authentication failed. Check profile ID '.

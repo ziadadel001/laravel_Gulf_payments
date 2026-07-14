@@ -109,6 +109,7 @@ final class PayPalInstaller extends AbstractGatewayInstaller
         $returnRoute = $webhookRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'paypal' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'paypal') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set PAYPAL_CLIENT_ID + PAYPAL_CLIENT_SECRET in your .env (Developer Dashboard → your app → '.
                 'API credentials). These are the OAuth client_credentials pair — the package exchanges them for '.
                 'a cached, short-lived Bearer access token (there is NO static key, and the id/secret NEVER '.

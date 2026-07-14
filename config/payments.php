@@ -361,9 +361,9 @@ return [
 
         // Paymob (Egypt / KSA / UAE / Oman) — the package's 2nd real driver
         // (hosted checkout + refunds + capture/void + browser-return ingress).
-        // Shipped COMMENTED like the paypal stub: an opt-in template the installer
-        // (`payments:install --gateway=paymob`) activates. Uncomment + fill the env
-        // keys to enable. Region IS the base URL; test vs live is the KEYS, not the
+        // Shipped COMMENTED like the paypal stub: an opt-in template YOU activate by
+        // uncommenting (`payments:install --gateway=paymob` writes the env keys + prints
+        // setup notes, but never touches this block). Uncomment + fill the env keys to enable. Region IS the base URL; test vs live is the KEYS, not the
         // URL — so there is deliberately no test_mode flag.
         // 'paymob' => [
         //     'driver' => \Gulf\Payments\Gateways\Paymob\PaymobGateway::class,
@@ -383,9 +383,9 @@ return [
 
         // MyFatoorah (Kuwait / GCC / MENA aggregator — KNET, mada, cards, Apple Pay)
         // — the package's 3rd driver (hosted checkout + refunds + webhook/return
-        // confirmation). Shipped COMMENTED like the paymob stub: an opt-in template
-        // the installer (`payments:install --gateway=myfatoorah`) activates. Uncomment
-        // + fill the env keys to enable. The API token is COUNTRY-SCOPED and the
+        // confirmation). Shipped COMMENTED like the paymob stub: an opt-in template YOU
+        // activate by uncommenting (`payments:install --gateway=myfatoorah` writes the env
+        // keys + setup notes, not this block). Uncomment + fill the env keys to enable. The API token is COUNTRY-SCOPED and the
         // base_url must match its country. Sandbox is a DIFFERENT HOST (apitest) — so
         // test vs live is the token AND the URL (there is deliberately no test_mode flag).
         // 'myfatoorah' => [
@@ -402,8 +402,8 @@ return [
         // + manual capture on fulfillment + close-as-void + refund-post-close + webhook/
         // return confirmation). Uses the `hosted_checkout` flow (point a flow block's
         // 'gateway' at 'tabby'). Shipped COMMENTED like the paymob/myfatoorah stubs: an
-        // opt-in template the installer (`payments:install --gateway=tabby`) activates.
-        // Uncomment + fill the env keys to enable. Environment is the KEY PREFIX
+        // opt-in template YOU activate by uncommenting (`payments:install --gateway=tabby`
+        // writes the env keys + setup notes, not this block). Uncomment + fill the env keys to enable. Environment is the KEY PREFIX
         // (sk_test_ / sk_live_) — same host either way. Region IS the base URL:
         // api.tabby.ai (UAE/KWT) vs api.tabby.sa (KSA).
         // 'tabby' => [
@@ -440,7 +440,8 @@ return [
         // seam + manual capture + cancel-as-void + post-capture refund + webhook/return
         // confirmation). Uses the `hosted_checkout` flow (point a flow block's 'gateway'
         // at 'tamara'). Shipped COMMENTED like the tabby/myfatoorah stubs: an opt-in
-        // template the installer (`payments:install --gateway=tamara`) activates.
+        // template YOU activate by uncommenting (`payments:install --gateway=tamara` writes
+        // the env keys + setup notes, not this block).
         // Environment IS the host: sandbox api-sandbox.tamara.co (the default) vs
         // production api.tamara.co — set TAMARA_BASE_URL consciously for live.
         // 'tamara' => [

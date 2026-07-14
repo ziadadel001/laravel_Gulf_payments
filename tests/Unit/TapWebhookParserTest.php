@@ -218,6 +218,21 @@ it('gives two distinct partial refunds (different cumulative) distinct eventIds'
     expect($firstEvent->eventId)->not->toBe($secondEvent->eventId);
 });
 
+it('gives two SAME-amount partial refunds distinct eventIds (dedupe keys on the refund id, not the amount)', function (): void {
+    // Two portal-initiated partial refunds of the IDENTICAL amount against one charge. The
+    // dedupe discriminator is each refund's OWN id (re_…), so the second does NOT collapse
+    // onto the first's slot and get silently dropped (the pre-fix amount discriminator did).
+    $first = tapObject(['id' => 're_same_a', 'status' => 'REFUNDED', 'amount' => '5.000', 'charge_id' => TAP_PARSER_CHARGE_ID]);
+    $second = tapObject(['id' => 're_same_b', 'status' => 'REFUNDED', 'amount' => '5.000', 'charge_id' => TAP_PARSER_CHARGE_ID]);
+
+    $firstEvent = tapParser()->fromWebhook(tapPayload($first), tapSignedHeaders($first));
+    $secondEvent = tapParser()->fromWebhook(tapPayload($second), tapSignedHeaders($second));
+
+    /** @var NormalizedEvent $firstEvent */
+    /** @var NormalizedEvent $secondEvent */
+    expect($firstEvent->eventId)->not->toBe($secondEvent->eventId);
+});
+
 it('collapses fromRetrieve onto the webhook dedupe slot for the same transition', function (): void {
     // The webhook and the retrieve of the SAME CAPTURED charge must synthesize the
     // IDENTICAL eventId (single axis + fixed sentinel + status+amount component).

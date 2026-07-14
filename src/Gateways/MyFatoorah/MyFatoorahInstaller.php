@@ -105,6 +105,7 @@ final class MyFatoorahInstaller extends AbstractGatewayInstaller
         $returnRoute = $webhookRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'myfatoorah' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'myfatoorah') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set MYFATOORAH_API_TOKEN and MYFATOORAH_WEBHOOK_SECRET in your .env. The API token '.
                 'lives in the MyFatoorah portal -> Integration Settings -> API Key (max 5 keys/account).',
             'The API token is COUNTRY-SCOPED and MUST match MYFATOORAH_BASE_URL. Leave MYFATOORAH_BASE_URL '.

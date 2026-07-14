@@ -24,7 +24,11 @@ it('allows every edge in the locked SPEC transition table', function (): void {
         // v2.0.0 Wave 1 — RATIFIED MAJOR reversal edges (refund fail/cancel):
         'partially_refunded' => ['partially_refunded', 'refunded', 'disputed', 'succeeded'],
         'refunded' => ['partially_refunded', 'succeeded'],
-        'disputed' => ['succeeded', 'refunded', 'failed'],
+        // v2.11.3 — 'partially_refunded' added: a PARTIAL refund of a disputed payment
+        // resolves to partially_refunded (resolveTargetStatus derives it from the ledger),
+        // and disputed->refunded (full) was already legal — this makes the declared table
+        // match the behavior the transitioner applies (guard-vs-apply consistency).
+        'disputed' => ['succeeded', 'partially_refunded', 'refunded', 'failed'],
     ];
 
     foreach ($allowed as $from => $tos) {
@@ -51,6 +55,14 @@ it('rejects illegal transitions', function (): void {
         // (the ratified reversal edges), but never back to created.
         ->and($this->machine->canTransition(PaymentStatus::Refunded, PaymentStatus::Created))->toBeFalse()
         ->and($this->machine->canTransition(PaymentStatus::Failed, PaymentStatus::Succeeded))->toBeFalse();
+});
+
+it('permits a partial refund of a disputed payment (v2.11.3 — guard/apply consistency)', function (): void {
+    // A partial refund of a disputed charge resolves to partially_refunded; disputed->refunded
+    // (full) was already legal, so this closes the guard-checks-raw-target / applies-resolved
+    // -target divergence rather than stranding a refund that already executed at the gateway.
+    expect($this->machine->canTransition(PaymentStatus::Disputed, PaymentStatus::PartiallyRefunded))->toBeTrue()
+        ->and($this->machine->canTransition(PaymentStatus::Disputed, PaymentStatus::Refunded))->toBeTrue();
 });
 
 it('permits the ratified refund-reversal edges (v2.0.0 MAJOR)', function (): void {

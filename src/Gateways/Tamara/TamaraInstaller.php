@@ -107,6 +107,7 @@ final class TamaraInstaller extends AbstractGatewayInstaller
         $returnRoute = $webhookRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'tamara' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'tamara') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set TAMARA_API_TOKEN and TAMARA_NOTIFICATION_TOKEN in your .env. Both are issued in '.
                 'the Tamara Partners Portal: the API Token is the Bearer on every REST call; the '.
                 'Notification Token is the HS256 secret Tamara signs every webhook\'s tamaraToken JWT with.',

@@ -106,6 +106,7 @@ final class FawryInstaller extends AbstractGatewayInstaller
         $returnRoute = $webhookRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'fawry' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'fawry') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set FAWRY_MERCHANT_CODE + FAWRY_SECURE_KEY in your .env (from your Fawry onboarding pack). '.
                 'THE SIGNATURE IS THE AUTH — there is NO bearer token / auth header: the merchant_code rides '.
                 'in every body and the secure_key (the "merchant secure hash key") SUFFIXES every request and '.

@@ -5,6 +5,72 @@ All notable changes to `gulf/payments` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.3] — 2026-07-14
+
+**Hardening pass — eight audit findings, each with a regression test.** No new gateway, no contract
+change, no new dependency; the frozen `GatewayDriver` contract and the webhook ingress stay
+byte-identical. A focused multi-auditor sweep (six parallel readers, adversarial cross-verification)
+surfaced eight defects/gaps ranging from a money-safety hazard to DX papercuts; all eight are fixed
+and locked. Full suite **2062 passed / 53 skipped / 0 failed**, PHPStan L8 clean, Pint clean.
+
+### Fixed — money safety
+
+- **Deterministic idempotency key on a scheduled balance settlement.** `PaymentManager::settleBalance()`
+  minted a fresh random idempotency key each attempt, so a settlement whose response was LOST in
+  transit (transient network failure) would be re-charged under a NEW key on the next scheduler tick
+  — a duplicate off-session charge. The key is now derived: `balance:<uuid>:a<failed-child-count>`.
+  The failed-child count only advances on a genuine gateway DECLINE (never on a transient no-response),
+  so a lost-response retry reuses the SAME key (the gateway dedupes it) while a real decline correctly
+  rotates to a fresh attempt. Mirrors the existing `chargeSubscription()` derivation. Two tests lock
+  both halves (reuse-on-transient, rotate-on-decline).
+
+- **Tap refund-webhook corroboration.** A `charge.refunded` webhook naming a `re_…` refund now
+  GETs `/v2/refunds/{id}` and asserts the authoritative `charge_id` matches the delivered charge
+  before the ledger is touched — a forged/retargeted refund event is rejected
+  (`refund_charge_mismatch` / `refund_corroboration_failed`), and a `GatewayUnavailableException`
+  propagates so the sweep retries rather than silently accepting. Mirrors
+  `PaymobGateway::corroborateChildParent`. Four tests.
+
+### Fixed — correctness
+
+- **`disputed → partially_refunded` is now a permitted transition.** The state machine allowed a
+  full refund of a disputed payment but not a PARTIAL one, so a partial refund issued while a dispute
+  was open was stranded (the transitioner rejected the authoritative gateway event). Widened the
+  `disputed` ALLOWED row to include `partially_refunded`. (The audit's first-pass fix proposed
+  rejecting the event; adversarial verification corrected it to widening the table so a real refund
+  is never dropped.) Test added.
+
+- **Reconcile no longer reports a same-state poll as a "repair".** `ReconcilePendingPayments` counted
+  every applied poll toward `payments.reconcile.repaired` and fired `ReconcileRepaired`, even when the
+  gateway reported the SAME status the row already held (a genuinely still-pending intent) — inflating
+  the repair metric. The repaired counter + event are now gated on an actual status CHANGE. Crucially,
+  the same-state event is still APPLIED so the lifecycle event re-emits — the load-bearing backstop a
+  `SupportsOrderAuthorization` reactor (Tamara / PayPal) relies on to re-fire the authorise/capture
+  for a stuck approved row. Test asserts: no false repair, but the reactor re-trigger is preserved.
+
+- **Tap refund dedupe keyed on the refund id.** Two DISTINCT same-amount partial refunds shared one
+  synthetic `eventId` (`refunded:<minor>`), so the second was dropped as a duplicate. The discriminator
+  now uses the `re_…` refund id (amount fallback only when absent). Test added.
+
+### Fixed — DX / robustness
+
+- **The published Stripe webhook controller stub no longer references a nonexistent method.**
+  `StripeWebhookController.php.stub` called `Payments::handleWebhook()` (no such facade method); it now
+  delegates to the package's `WebhookController` (`return $webhooks($request, 'stripe')`), the same
+  ingress the auto-registered route uses. Test asserts the stub is valid PHP, carries no `handleWebhook`,
+  and delegates.
+
+- **Every opt-in installer now tells the operator to ACTIVATE the gateway.** Each gateway ships its
+  `config('payments.gateways.<key>')` block COMMENTED and will not resolve until it is uncommented and
+  a flow points at it — but the install output never said so, and four config comments (paymob,
+  myfatoorah, tabby, tamara) falsely claimed the installer did the activation. Each opt-in installer
+  now surfaces an `ACTIVATE THIS GATEWAY: uncomment …` note as its FIRST post-install note, and the
+  four misleading comments are corrected. Nine tests (one per opt-in gateway).
+
+- **Paymob legacy-token refresh under a mid-inquiry 401.** Regression coverage locks that the child
+  cross-check recovers a 401 on `/api/acceptance/transactions/*` by force-refreshing the legacy token
+  and retrying the inquiry with the fresh Bearer (rather than aborting the corroboration). Test added.
+
 ## [2.11.2] — 2026-07-13
 
 ### Fixed — the `payments:install --stubs` route fragments (ship-broken out of the box)

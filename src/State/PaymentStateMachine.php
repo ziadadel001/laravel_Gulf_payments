@@ -50,7 +50,7 @@ final class PaymentStateMachine
         'succeeded' => ['partially_refunded', 'refunded', 'disputed'],
         'partially_refunded' => ['partially_refunded', 'refunded', 'disputed', 'succeeded'],
         'refunded' => ['partially_refunded', 'succeeded'],
-        'disputed' => ['succeeded', 'refunded', 'failed'],
+        'disputed' => ['succeeded', 'partially_refunded', 'refunded', 'failed'],
         // terminal (no outgoing): failed, canceled, expired
     ];
 

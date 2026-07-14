@@ -4,42 +4,39 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Payments;
 
-use Gulf\Payments\Facades\Payments;
+use Gulf\Payments\Webhooks\WebhookController;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 
 /**
  * OPT-IN Stripe webhook controller published by `php artisan payments:install`.
  *
- * You only need this if you want to own the webhook endpoint yourself. By
- * default gulf/payments registers its own route (POST /payments/webhook/stripe)
- * and you can delete this file. When you DO use it, point your custom route at
- * this controller and Stripe's dashboard at that URL.
+ * You only need this if you want to OWN the webhook endpoint yourself (to add your
+ * own logging, tracing, feature flags, etc.). By default gulf/payments already
+ * registers its own route (POST /payments/webhook/stripe) and you can delete this
+ * file. When you DO use it, point your custom route at this controller and Stripe's
+ * dashboard at that URL.
  *
- * The controller stays thin: it hands the raw body + headers to the Stripe
- * driver for signature verification + normalization, then lets the package
- * advance the payment. Never trust an unverified payload.
+ * The controller stays THIN and DELEGATES to the package's own WebhookController,
+ * which runs the full, supported ingress pipeline for you: it verifies the
+ * Stripe-Signature header (400 on a bad signature), normalizes the event,
+ * de-duplicates on (gateway, event_id), matches the ledger row, and advances the
+ * payment state — the exact path the default route uses. There is deliberately NO
+ * public API that accepts an already-parsed event, so hand the RAW request straight
+ * to the package rather than parsing it here and trying to re-enter the pipeline.
+ * Never trust an unverified payload — let the package verify it.
  */
 final class StripeWebhookController
 {
-    public function __invoke(Request $request): Response
+    public function __invoke(Request $request, WebhookController $webhooks): Response
     {
-        $driver = Payments::gateway('stripe');
+        // ── Add any custom pre-processing here (structured logging, metrics, a
+        //    feature-flag short-circuit, …). Do NOT act on the body before the
+        //    package verifies its signature below. ──
 
-        // Verifies the Stripe-Signature header and normalizes the event.
-        // Throws WebhookSignatureException on a bad signature (=> 400).
-        $event = $driver->parseWebhook($request->getContent(), $request->headers->all());
-
-        if ($event === null) {
-            // Unrecognized event type — acknowledge so Stripe stops retrying.
-            return response()->noContent();
-        }
-
-        // Delegate matching + state advancement to the package. See the
-        // package README for the full ingress pipeline if you need to customize
-        // dedupe / reconciliation behaviour here.
-        // Payments::handleWebhook('stripe', $event);
-
-        return response('', Response::HTTP_OK);
+        // Verify + de-dupe + advance, all in one supported call. Returns:
+        //   200 on success or a duplicate, 202 when the event has no matching row
+        //   yet (Stripe will redeliver), 400 on a signature failure.
+        return $webhooks($request, 'stripe');
     }
 }

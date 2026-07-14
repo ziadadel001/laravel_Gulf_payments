@@ -105,6 +105,7 @@ final class TapInstaller extends AbstractGatewayInstaller
         $returnRoute = $webhookRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'tap' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'tap') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set TAP_SECRET_KEY in your .env. The SAME secret key (sk_test_... test / sk_live_... live) '.
                 'both authenticates (Authorization: Bearer) AND signs the webhook hashstring — there is '.
                 'deliberately NO separate webhook secret. Environment is the KEY PREFIX, not a flag: '.

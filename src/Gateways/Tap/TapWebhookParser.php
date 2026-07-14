@@ -214,15 +214,23 @@ final class TapWebhookParser
             // partial (e.g. 12.500 -> 7.500) and demote Refunded -> PartiallyRefunded — the
             // MyFatoorah-blocker class. The API refund() path returns the increment that
             // PaymentManager accumulates, and reconcile/retrieve() backstops; the per-refund
-            // figure stays observable in `raw`. It is retained here ONLY as the dedupe
-            // discriminator so two distinct partial-refund webhooks never collide.
-            $refundedMinor = $this->minorUnits($object['amount'] ?? null, $currency);
+            // figure stays observable in `raw`.
+            //
+            // Dedupe discriminator = the refund object's OWN id (re_..., x_id — SIGNED and
+            // validated non-empty at step 3), so two DISTINCT partial refunds never collide
+            // even when they are the SAME amount (mirrors MyFatoorah's Refund.Id and PayTabs'
+            // refund-child tran_ref). The per-refund amount is only a last-resort fallback if
+            // an id is ever absent. (Keying on the amount collapsed equal-amount partials.)
+            $refundId = $this->str($object['id'] ?? null);
+            $discriminator = $refundId !== ''
+                ? $refundId
+                : (string) $this->minorUnits($object['amount'] ?? null, $currency);
 
             return new NormalizedEvent(
                 eventId: $this->dedup->key(
                     'tap',
                     $reference,
-                    'refunded:'.$refundedMinor,
+                    'refunded:'.$discriminator,
                     new \DateTimeImmutable(self::DEDUPE_EPOCH),
                 ),
                 type: self::TYPE,

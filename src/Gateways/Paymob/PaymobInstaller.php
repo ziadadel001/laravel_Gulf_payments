@@ -104,6 +104,7 @@ final class PaymobInstaller extends AbstractGatewayInstaller
         $returnRoute = $callbackRoute.'/return';
 
         return [
+            "ACTIVATE THIS GATEWAY: uncomment the 'paymob' => [...] block in config/payments.php and point at least one flow at it ('gateway' => 'paymob') — the gateway will NOT resolve until you do (an un-activated block yields an undefined-gateway error at runtime).",
             'Set PAYMOB_SECRET_KEY, PAYMOB_PUBLIC_KEY and PAYMOB_HMAC_SECRET in your .env. '.
                 'PAYMOB_API_KEY (legacy) is optional and only powers retrieve()/reconcile.',
             'Set PAYMOB_INTEGRATION_CARD (and optionally PAYMOB_INTEGRATION_WALLET) to the numeric '.
